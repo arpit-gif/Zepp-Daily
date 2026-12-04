@@ -41,6 +41,7 @@ jobs:
           REPO="${GITHUB_REPOSITORY#*/}"
           cat > www/config.js <<JS
           window.ZEPP_DATA_URL = "https://${OWNER}.github.io/${REPO}/data.enc";
+          window.ZEPP_REPO = "${GITHUB_REPOSITORY}";
           window.ZEPP_REMINDER_HOUR = ${{ vars.REMINDER_HOUR || 8 }};
           window.ZEPP_REMINDER_MINUTE = ${{ vars.REMINDER_MINUTE || 30 }};
           JS

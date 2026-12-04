@@ -96,6 +96,8 @@ def test_merge_workouts_prefers_strava_duplicate():
 def test_run_without_credentials_writes_site(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "HISTORY", tmp_path / "history.enc")
     monkeypatch.setattr(run, "STRAVA_STATE", tmp_path / "strava.enc")
+    monkeypatch.setattr(run, "PLAN", tmp_path / "plan.enc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(run, "SITE", tmp_path / "public")
     monkeypatch.setenv("DATA_PASSPHRASE", "pw")
     for k in ("ZEPP_EMAIL", "ZEPP_PASSWORD", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET"):
@@ -119,6 +121,8 @@ def test_coach_export_has_tables():
 def test_coach_link_published(tmp_path, monkeypatch):
     monkeypatch.setattr(run, "HISTORY", tmp_path / "history.enc")
     monkeypatch.setattr(run, "STRAVA_STATE", tmp_path / "strava.enc")
+    monkeypatch.setattr(run, "PLAN", tmp_path / "plan.enc")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.setattr(run, "SITE", tmp_path / "public")
     monkeypatch.setenv("DATA_PASSPHRASE", "pw")
     monkeypatch.setenv("COACH_LINK_TOKEN", "a" * 32)
@@ -153,3 +157,82 @@ def test_summary_accepts_string_numbers():
 
 def test_clean_converts_and_drops_sentinels():
     assert zepp._clean("35") == 35 and zepp._clean("255") is None and zepp._clean(None) is None
+
+
+class _Resp:
+    def __init__(self, status, body):
+        self.status_code, self._body, self.text = status, body, str(body)
+
+    def json(self):
+        return self._body
+
+
+def test_daily_note_uses_plan_and_falls_back(monkeypatch):
+    from pipeline import ai_coach
+    calls = []
+
+    def fake_post(url, headers, json, timeout):
+        calls.append((url, json))
+        if "gemini-3.8-flash" in url:
+            return _Resp(429, {})
+        return _Resp(200, {"candidates": [{"content": {"parts": [
+            {"text": "thinking", "thought": True}, {"text": "Easy 6 km today."}]}}]})
+
+    monkeypatch.setattr(ai_coach.requests, "post", fake_post)
+    monkeypatch.setenv("GEMINI_API_KEY", "k")
+    monkeypatch.delenv("COACH_MODEL", raising=False)
+    note = ai_coach.daily_note("| table |", "Sat long run 16 km", "", date(2026, 12, 4))
+    assert note == {"text": "Easy 6 km today.", "model": "gemini-3.5-flash-lite", "date": "2026-12-04"}
+    system = calls[0][1]["systemInstruction"]["parts"][0]["text"]
+    assert "Sat long run 16 km" in system and "Friday, 04 December 2026" in system
+
+
+def test_daily_note_none_without_key(monkeypatch):
+    from pipeline import ai_coach
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("COACH_MODEL", raising=False)
+    assert ai_coach.daily_note("", "", "", date(2026, 12, 4)) is None
+
+
+def test_run_includes_plan_and_note(tmp_path, monkeypatch):
+    from pipeline import ai_coach
+    monkeypatch.setattr(run, "HISTORY", tmp_path / "history.enc")
+    monkeypatch.setattr(run, "STRAVA_STATE", tmp_path / "strava.enc")
+    monkeypatch.setattr(run, "PLAN", tmp_path / "plan.enc")
+    monkeypatch.setattr(run, "SITE", tmp_path / "public")
+    monkeypatch.setenv("DATA_PASSPHRASE", "pw")
+    for k in ("ZEPP_EMAIL", "ZEPP_PASSWORD", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+    (tmp_path / "plan.enc").write_text(crypto.encrypt_json(
+        {"plan": "HM 15 Feb", "profile": "", "updated": "2026-12-04T01:00:00Z"}, "pw"))
+    seen = {}
+
+    def fake_note(coach_md, plan, profile, today):
+        seen["plan"] = plan
+        return {"text": "Rest.", "model": "m", "date": today.isoformat()}
+
+    monkeypatch.setattr(ai_coach, "daily_note", fake_note)
+    assert run.main() == 0
+    payload = crypto.decrypt_json((tmp_path / "public" / "data.enc").read_text(), "pw")
+    assert seen["plan"] == "HM 15 Feb"
+    assert payload["plan"]["plan"] == "HM 15 Feb" and payload["coach_note"]["text"] == "Rest."
+    assert payload["status"]["coach"] == "ok, m"
+
+
+def test_run_survives_coach_failure(tmp_path, monkeypatch):
+    from pipeline import ai_coach
+    monkeypatch.setattr(run, "HISTORY", tmp_path / "history.enc")
+    monkeypatch.setattr(run, "STRAVA_STATE", tmp_path / "strava.enc")
+    monkeypatch.setattr(run, "PLAN", tmp_path / "plan.enc")
+    monkeypatch.setattr(run, "SITE", tmp_path / "public")
+    monkeypatch.setenv("DATA_PASSPHRASE", "pw")
+    for k in ("ZEPP_EMAIL", "ZEPP_PASSWORD", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+
+    def boom(*a):
+        raise ai_coach.CoachError("Gemini HTTP 500")
+
+    monkeypatch.setattr(ai_coach, "daily_note", boom)
+    assert run.main() == 0
+    payload = crypto.decrypt_json((tmp_path / "public" / "data.enc").read_text(), "pw")
+    assert payload["coach_note"] is None and payload["status"]["coach"].startswith("error")
