@@ -3,113 +3,174 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f172a">
+  <meta name="theme-color" content="#0b0b0d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f4f4f6" media="(prefers-color-scheme: light)">
   <meta name="robots" content="noindex">
   <title>Daily Health</title>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
   <link rel="stylesheet" href="style.css">
+  <script>try { const t = localStorage.getItem("theme"); if (t) document.documentElement.dataset.theme = t; } catch {}</script>
   <script src="config.js"></script>
 </head>
 <body>
   <main id="app">
-    <section id="lock" class="card lock" hidden>
-      <h1>Daily Health</h1>
-      <p class="muted">Your data is encrypted. Enter your passphrase to open it on this device.</p>
-      <form id="unlock">
-        <input id="pass" type="password" autocomplete="current-password" placeholder="Passphrase" required>
-        <button type="submit">Unlock</button>
-      </form>
-      <p id="lock-error" class="error" hidden></p>
+    <section id="lock" class="lock" hidden>
+      <div class="lock-card">
+        <div class="logo" aria-hidden="true"><svg viewBox="0 0 48 48"><circle cx="24" cy="24" r="19" fill="none" stroke="var(--c-recovery)" stroke-width="5" stroke-linecap="round" stroke-dasharray="90 200" transform="rotate(-90 24 24)"/><circle cx="24" cy="24" r="11" fill="none" stroke="var(--c-strain)" stroke-width="5" stroke-linecap="round" stroke-dasharray="45 200" transform="rotate(-90 24 24)"/></svg></div>
+        <h1>Daily Health</h1>
+        <p class="muted">Your data is encrypted. Enter your passphrase to open it on this device.</p>
+        <form id="unlock">
+          <input id="pass" type="password" autocomplete="current-password" placeholder="Passphrase" required>
+          <button type="submit" class="primary">Unlock</button>
+        </form>
+        <p id="lock-error" class="error" hidden></p>
+      </div>
     </section>
 
     <section id="dash" hidden>
       <header class="top">
         <div>
+          <p class="eyebrow" id="hero-date"></p>
           <h1 id="title">Today</h1>
-          <p id="updated" class="muted small"></p>
         </div>
         <div class="actions">
-          <button id="refresh" class="ghost" aria-label="Refresh">Refresh</button>
-          <button id="forget" class="ghost" aria-label="Lock">Lock</button>
+          <button id="refresh-now" class="pill" title="Fetch the latest data from your watch now">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>Refresh</span>
+          </button>
+          <button id="theme" class="icon-btn" aria-label="Switch light or dark theme" title="Theme">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a9 9 0 1 0 9 9 7 7 0 0 1-9-9z" fill="currentColor"/></svg>
+          </button>
+          <button id="forget" class="icon-btn" aria-label="Lock" title="Lock">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3" fill="none" stroke="currentColor" stroke-width="2"/></svg>
+          </button>
         </div>
       </header>
+      <p id="refresh-status" class="muted small" hidden></p>
       <p id="stale" class="warn" hidden></p>
 
-      <article id="hero" class="card hero">
-        <p class="eyebrow" id="hero-date"></p>
-        <h2 id="headline"></h2>
-        <p id="advice"></p>
-      </article>
+      <nav class="tabs" role="tablist">
+        <button role="tab" data-tab="today" aria-selected="true"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Today</span></button>
+        <button role="tab" data-tab="activity"><svg viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Activity</span></button>
+        <button role="tab" data-tab="trends"><svg viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg><span>Trends</span></button>
+        <button role="tab" data-tab="coach"><svg viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg><span>Coach</span></button>
+      </nav>
 
-      <article class="card coach-card">
-        <div class="row"><h3>Coach</h3><button id="coach-refresh" class="ghost">New note</button></div>
-        <div id="coach-note" class="note-body"></div>
-      </article>
+      <!-- TODAY -->
+      <div class="panel" data-panel="today">
+        <section class="rings" id="rings"></section>
 
-      <div id="metrics" class="grid"></div>
+        <article id="hero" class="card verdict">
+          <div class="verdict-head"><span id="level-chip" class="chip"></span></div>
+          <h2 id="headline"></h2>
+          <p id="advice" class="muted"></p>
+        </article>
 
-      <article class="card">
-        <div class="row"><h3>Chat with your coach</h3><button id="chat-clear" class="ghost">Clear</button></div>
-        <div id="chat-log" class="chat-log"></div>
-        <form id="chat-form" class="chat-form">
-          <textarea id="chat-input" rows="2" placeholder="Ask your coach..."></textarea>
-          <button id="chat-send" type="submit">Send</button>
-        </form>
-      </article>
+        <article class="card coach-card">
+          <div class="row"><h3><span class="dot coach"></span>Coach</h3><button id="coach-refresh" class="ghost small">New note</button></div>
+          <div id="coach-note" class="note-body"></div>
+        </article>
 
-      <article class="card coach">
-        <h3>Ask Claude to coach you</h3>
-        <p class="muted small">Copies your last 30 days (sleep, HRV, resting HR, workouts) as text. Paste it into Claude instead of screenshots.</p>
-        <button id="copy-coach">Copy for Claude</button>
-        <span id="copy-ok" class="muted small" hidden>Copied</span>
-      </article>
+        <article class="card" id="latest-card" hidden>
+          <div class="row"><h3>Latest workout</h3><button class="ghost small" id="latest-open">Details</button></div>
+          <div id="latest"></div>
+        </article>
 
-      <article class="card">
-        <h3>HRV, last 30 days</h3>
-        <p class="muted small">Shaded band is your normal range (30-day average ± 1 SD).</p>
-        <div id="chart-hrv" class="chart"></div>
-      </article>
+        <h3 class="section">Body</h3>
+        <div id="metrics" class="grid tiles"></div>
 
-      <article class="card">
-        <h3>Sleep, last 14 nights</h3>
-        <div class="legend small"><span class="k deep"></span>Deep <span class="k rem"></span>REM <span class="k light"></span>Light <span class="k awake"></span>Awake</div>
-        <div id="chart-sleep" class="chart"></div>
-      </article>
+        <h3 class="section">Fitness</h3>
+        <div id="fitness" class="grid tiles"></div>
+      </div>
 
-      <article class="card">
-        <h3>Resting heart rate, last 30 days</h3>
-        <div id="chart-rhr" class="chart"></div>
-      </article>
+      <!-- ACTIVITY -->
+      <div class="panel" data-panel="activity" hidden>
+        <div id="activity-list"></div>
+      </div>
 
-      <article class="card">
-        <h3>Workouts, last 14 days</h3>
-        <ul id="workouts" class="list"></ul>
-      </article>
+      <!-- TRENDS -->
+      <div class="panel" data-panel="trends" hidden>
+        <div class="filters" role="group" aria-label="Time range">
+          <button data-range="84" class="seg">12 weeks</button>
+          <button data-range="182" class="seg">6 months</button>
+          <button data-range="365" class="seg">1 year</button>
+        </div>
+        <article class="card">
+          <div class="row"><h3>Weekly running distance</h3><span id="week-total" class="muted small"></span></div>
+          <div id="chart-weeks" class="chart"></div>
+        </article>
+        <h3 class="section">Personal records</h3>
+        <div id="records" class="grid records"></div>
+        <div class="grid two">
+          <article class="card"><h3>VO2 max</h3><p class="muted small">Watch estimate after outdoor runs.</p><div id="chart-vo2" class="chart"></div></article>
+          <article class="card"><h3>Lactate threshold</h3><p class="muted small">Pace (min/km) at threshold, latest estimate per month.</p><div id="chart-lt" class="chart"></div></article>
+          <article class="card"><h3>HRV</h3><p class="muted small">Shaded band is your normal range (average ± 1 SD).</p><div id="chart-hrv" class="chart"></div></article>
+          <article class="card"><h3>Resting heart rate</h3><p class="muted small">Lower than usual is a sign of good recovery.</p><div id="chart-rhr" class="chart"></div></article>
+        </div>
+        <article class="card">
+          <h3>Sleep stages</h3>
+          <div class="legend small" id="sleep-legend"></div>
+          <div id="chart-sleep" class="chart"></div>
+        </article>
+      </div>
 
-      <details class="card">
-        <summary><strong>Coach settings and training plan</strong></summary>
-        <label class="small">Training plan (paste your current plan; the coach updates it when you agree to changes)
-          <textarea id="coach-plan" rows="10" placeholder="e.g. Half marathon on 15 Feb 2027, goal 1:50. Week 1: Tue 6 km easy, Thu 5x800 m at 4:55/km..."></textarea></label>
-        <label class="small">About you (age, injuries, which days you can train, goals)
-          <textarea id="coach-profile" rows="3"></textarea></label>
-        <label class="small">GitHub token to sync your plan across devices and into the daily note (fine-grained, only this repository, Contents: read and write; stays on this device)
-          <input id="coach-gh" type="password" autocomplete="off" placeholder="github_pat_..."></label>
-        <p class="muted small">The daily note is written every morning by the GitHub job using the GEMINI_API_KEY repository secret. The keys below are only for chatting from this device.</p>
-        <label class="small">Chat model <select id="coach-model"></select></label>
-        <label class="small">Gemini API key, free from aistudio.google.com (stays on this device only)
-          <input id="coach-gkey" type="password" autocomplete="off" placeholder="AIza..."></label>
-        <label class="small">Anthropic API key, only for Claude models (stays on this device only)
-          <input id="coach-key" type="password" autocomplete="off" placeholder="sk-ant-..."></label>
-        <p class="muted small">Privacy: on Gemini's free tier, Google may use your messages and data to improve its products, and human reviewers may read them. To avoid that, enable billing on your Google AI Studio project (then pay per use) or pick a Claude model.</p>
-        <button id="coach-save">Save</button>
-        <button id="coach-backup" class="ghost">Copy plan backup</button>
-        <span id="coach-saved" class="muted small" hidden>Saved</span>
-      </details>
+      <!-- COACH -->
+      <div class="panel" data-panel="coach" hidden>
+        <article class="card chat-card">
+          <div class="row"><h3>Chat with your coach</h3><button id="chat-clear" class="ghost small">Clear</button></div>
+          <div id="chat-log" class="chat-log"></div>
+          <form id="chat-form" class="chat-form">
+            <textarea id="chat-input" rows="2" placeholder="Ask your coach..."></textarea>
+            <button id="chat-send" type="submit" class="primary">Send</button>
+          </form>
+        </article>
 
-      <p id="sources" class="muted small center"></p>
+        <details class="card" open>
+          <summary><strong>Training plan and settings</strong></summary>
+          <label class="small">Training plan (the coach updates it when you agree to changes)
+            <textarea id="coach-plan" rows="10" placeholder="e.g. Half marathon on 15 Feb 2027, goal 1:50. Week 1: Tue 6 km easy, Thu 5x800 m at 4:55/km..."></textarea></label>
+          <label class="small">About you (age, injuries, which days you can train, goals)
+            <textarea id="coach-profile" rows="3"></textarea></label>
+          <label class="small">GitHub token: syncs your plan and strength weights across devices, and powers Refresh (fine-grained, only this repository, Contents and Actions: read and write; stays on this device)
+            <input id="coach-gh" type="password" autocomplete="off" placeholder="github_pat_..."></label>
+          <p class="muted small">The daily note and workout feedback are written by the GitHub job using the GEMINI_API_KEY repository secret. The keys below are only for chatting from this device.</p>
+          <label class="small">Chat model <select id="coach-model"></select></label>
+          <label class="small">Gemini API key, free from aistudio.google.com (stays on this device only)
+            <input id="coach-gkey" type="password" autocomplete="off" placeholder="AIza..."></label>
+          <label class="small">Anthropic API key, only for Claude models (stays on this device only)
+            <input id="coach-key" type="password" autocomplete="off" placeholder="sk-ant-..."></label>
+          <p class="muted small">Privacy: on Gemini's free tier, Google may use your messages and data to improve its products, and human reviewers may read them. To avoid that, enable billing on your Google AI Studio project (then pay per use) or pick a Claude model.</p>
+          <div class="row-btns">
+            <button id="coach-save" class="primary">Save</button>
+            <button id="coach-backup" class="ghost">Copy plan backup</button>
+            <span id="coach-saved" class="muted small" hidden>Saved</span>
+          </div>
+        </details>
+
+        <article class="card">
+          <h3>Ask Claude to coach you</h3>
+          <p class="muted small">Copies your last 30 days (sleep, HRV, resting HR, workouts) as text. Paste it into Claude instead of screenshots.</p>
+          <button id="copy-coach" class="ghost">Copy for Claude</button>
+          <span id="copy-ok" class="muted small" hidden>Copied</span>
+        </article>
+        <p id="sources" class="muted small center"></p>
+      </div>
+    </section>
+
+    <!-- WORKOUT DETAIL (overlay page) -->
+    <section id="detail" class="detail" hidden aria-modal="true" role="dialog" aria-labelledby="d-title">
+      <header class="detail-top">
+        <button id="detail-back" class="icon-btn" aria-label="Back"><svg viewBox="0 0 24 24"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+        <div><p class="eyebrow" id="d-date"></p><h2 id="d-title"></h2></div>
+      </header>
+      <div id="d-body"></div>
     </section>
   </main>
+  <div id="tip" class="tip" hidden></div>
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script src="charts.js"></script>
   <script src="coach.js"></script>
   <script src="app.js"></script>
 </body>

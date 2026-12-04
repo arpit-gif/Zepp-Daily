@@ -55,13 +55,13 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
   }
   async function pushPlan() {
     const token = get(K.gh).trim(), r = repo(), pass = get("zepp-daily-passphrase");
-    if (!token || !r) return "Saved on this device. Add a GitHub token in Coach settings to share it with your other devices and the daily note.";
+    if (!token || !r) return "Saved on this device. Add a GitHub token in Coach settings to sync it to your other devices and the daily job.";
     if (!pass) return "Saved on this device. Unlock the dashboard first to sync it.";
     const url = `https://api.github.com/repos/${r}/contents/data/plan.enc`;
     const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
     const cur = await fetch(url, { headers, cache: "no-store" });
     const sha = cur.ok ? (await cur.json()).sha : undefined;
-    const blob = await encrypt({ plan: get(K.plan), profile: get(K.profile), updated: get(K.planAt) }, pass);
+    const blob = await encrypt({ ...extras(), plan: get(K.plan), profile: get(K.profile), updated: get(K.planAt) }, pass);
     const res = await fetch(url, { method: "PUT", headers, body: JSON.stringify({ message: "Update encrypted training plan", content: btoa(blob), sha }) });
     if (res.status === 401 || res.status === 403 || res.status === 404) return "Saved on this device, but GitHub refused the token. It needs Contents: read and write on " + r + ".";
     if (!res.ok) return `Saved on this device, but syncing failed (HTTP ${res.status}).`;
@@ -72,9 +72,19 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     $("coach-plan").value = plan; $("coach-profile").value = profile;
     try { return await pushPlan(); } catch (e) { return "Saved on this device, but syncing failed: " + e.message; }
   }
+  // Strength weights, exercise names and sport names travel in the same encrypted file as the plan.
+  const EXTRA_KEYS = ["set_edits", "exercise_names", "sport_names"];
+  function extras() { try { return JSON.parse(get("coach-extras", "{}")) || {}; } catch { return {}; } }
+  async function saveExtras(mutate) {
+    const x = extras(); mutate(x);
+    set("coach-extras", JSON.stringify(Object.fromEntries(EXTRA_KEYS.filter((k) => x[k]).map((k) => [k, x[k]]))));
+    set(K.planAt, new Date().toISOString());
+    try { return await pushPlan(); } catch (e) { return "Saved on this device, but syncing failed: " + e.message; }
+  }
   function adoptServerPlan() {
     const p = data?.plan;
     if (!p?.updated || (get(K.planAt) && get(K.planAt) >= p.updated)) return;
+    set("coach-extras", JSON.stringify(Object.fromEntries(EXTRA_KEYS.filter((k) => p[k]).map((k) => [k, p[k]]))));
     set(K.plan, p.plan || ""); set(K.profile, p.profile || ""); set(K.planAt, p.updated);
     $("coach-plan").value = p.plan || ""; $("coach-profile").value = p.profile || "";
   }
@@ -181,6 +191,7 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     const server = data?.coach_note;
     const planChanged = get(K.planAt) && data?.updated && get(K.planAt) > data.updated;
     const byline = (n) => `<p class="muted small">Written by the daily job with ${n.model}${n.date === todayISO() ? "" : " on " + n.date}.</p>`;
+    if (!box) return;
     const needKey = isGemini(get(K.model, MODELS[0][0])) ? K.gkey : K.key;
     const deviceKey = !!get(needKey);
     // Prefer today's note from the daily job; write one here only when asked, or when the plan changed since.
@@ -261,5 +272,7 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
   window.Coach = {
     init() { initSettings(); renderChat(); },
     onData(d) { data = d; adoptServerPlan(); dailyNote(false); },
+    saveExtras,
+    prefill(text) { const i = $("chat-input"); i.value = text; i.focus(); },
   };
 })();
