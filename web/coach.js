@@ -1,16 +1,24 @@
 /* AI coach: daily plan-aware note + chat, running on your own device.
  *
  * The API key, your training plan and the chat history stay on this device (local storage).
- * Requests go straight from the app to the AI provider; nothing passes through GitHub.
+ * Requests go straight from the app to the AI provider (Google Gemini or Anthropic); nothing passes through GitHub.
+ * Privacy: on Gemini's free tier Google may use prompts and answers to improve its products and
+ * human reviewers may read them. Enabling billing on the Google project, or switching to a Claude
+ * model, avoids that.
  * Plain fetch is used because this page has no build step to bundle an SDK.
  */
 (() => {
-  const K = { key: "coach-api-key", model: "coach-model", plan: "coach-plan", chat: "coach-chat", note: "coach-note", profile: "coach-profile" };
+  const K = { key: "coach-api-key", gkey: "coach-gemini-key", model: "coach-model", plan: "coach-plan", chat: "coach-chat", note: "coach-note", profile: "coach-profile" };
+  // Gemini works on Google's free tier; Claude models need prepaid Anthropic API credit.
   const MODELS = [
-    ["claude-sonnet-5-5", "Claude Sonnet 5.5 (recommended)"],
-    ["claude-haiku-5-5", "Claude Haiku 5.5 (cheapest)"],
-    ["claude-opus-5-5", "Claude Opus 5.5 (deepest, ~2x Sonnet cost)"],
+    ["gemini-3.8-flash", "Gemini 3.8 Flash (free tier)"],
+    ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite (free tier, higher limits, lighter)"],
+    ["claude-sonnet-5-5", "Claude Sonnet 5.5 (paid, about $1-2 a month)"],
+    ["claude-haiku-5-5", "Claude Haiku 5.5 (paid, about $0.10 a month)"],
+    ["claude-opus-5-5", "Claude Opus 5.5 (paid, about 2x Sonnet)"],
   ];
+  const GEMINI_BACKUP = "gemini-3.5-flash-lite";
+  const isGemini = (m) => m.startsWith("gemini");
   const get = (k, d = "") => { try { return localStorage.getItem(k) ?? d; } catch { return d; } };
   const set = (k, v) => { try { localStorage.setItem(k, v); } catch { /* ignore */ } };
   const $ = (id) => document.getElementById(id);
@@ -49,9 +57,45 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
   }
 
   async function ask(messages) {
-    const key = get(K.key);
-    if (!key) throw new Error("Add your API key in Coach settings first.");
     const model = get(K.model, MODELS[0][0]);
+    if (!isGemini(model)) return askClaude(messages, model);
+    try { return await askGemini(messages, model); }
+    catch (e) {
+      // Free quota for one model is separate from the other, so try the lighter model once.
+      if (e.retryable && model !== GEMINI_BACKUP) return (await askGemini(messages, GEMINI_BACKUP)) + "\n\n*(Answered by Gemini Flash-Lite: today's free quota for your main model is used up.)*";
+      throw e;
+    }
+  }
+
+  async function askGemini(messages, model) {
+    const key = get(K.gkey);
+    if (!key) throw new Error("Add your Gemini API key in Coach settings first (free at aistudio.google.com).");
+    const body = {
+      systemInstruction: { parts: [{ text: SYSTEM + "\n\n" + context() }] },
+      contents: messages.map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] })),
+      generationConfig: { maxOutputTokens: 4000 },
+    };
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
+      method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": key }, body: JSON.stringify(body),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const err = new Error(j?.error?.message || `HTTP ${res.status}`);
+      if (res.status === 429) { err.message = "Today's free Gemini quota is used up. It resets at midnight Pacific time, or enable billing on your Google project to lift the limit."; err.retryable = true; }
+      if (res.status === 404) err.retryable = true;
+      if (res.status === 400 && /API key/i.test(err.message)) err.message = "The Gemini API key was rejected. Check it in Coach settings.";
+      throw err;
+    }
+    if (j.promptFeedback?.blockReason) throw new Error("Gemini blocked that request. Try rephrasing.");
+    const parts = j.candidates?.[0]?.content?.parts || [];
+    const text = parts.filter((p) => !p.thought && p.text).map((p) => p.text).join("\n").trim();
+    if (!text) throw new Error("Gemini returned an empty answer. Try again.");
+    return text;
+  }
+
+  async function askClaude(messages, model) {
+    const key = get(K.key);
+    if (!key) throw new Error("Add your Anthropic API key in Coach settings first.");
     const body = {
       model, max_tokens: 4000,
       output_config: { effort: "medium" },
@@ -91,7 +135,8 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
   // ---------- daily note ----------
   async function dailyNote(force = false) {
     const box = $("coach-note");
-    if (!get(K.key)) { box.innerHTML = '<p class="muted">Add your API key in Coach settings below to get a daily coaching note.</p>'; return; }
+    const needKey = isGemini(get(K.model, MODELS[0][0])) ? K.gkey : K.key;
+    if (!get(needKey)) { box.innerHTML = '<p class="muted">Add a free Gemini API key in Coach settings below to get a daily coaching note.</p>'; return; }
     const stamp = (data?.updated || "") + "|" + new Date().toDateString();
     let cached = null;
     try { cached = JSON.parse(get(K.note, "null")); } catch { /* ignore */ }
@@ -137,10 +182,11 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     $("coach-model").innerHTML = MODELS.map(([v, l]) => `<option value="${v}">${l}</option>`).join("");
     $("coach-model").value = get(K.model, MODELS[0][0]);
     $("coach-key").value = get(K.key);
+    $("coach-gkey").value = get(K.gkey);
     $("coach-plan").value = get(K.plan);
     $("coach-profile").value = get(K.profile);
     $("coach-save").addEventListener("click", () => {
-      set(K.key, $("coach-key").value.trim()); set(K.model, $("coach-model").value);
+      set(K.key, $("coach-key").value.trim()); set(K.gkey, $("coach-gkey").value.trim()); set(K.model, $("coach-model").value);
       set(K.plan, $("coach-plan").value); set(K.profile, $("coach-profile").value);
       $("coach-saved").hidden = false; setTimeout(() => { $("coach-saved").hidden = true; }, 2000);
       dailyNote(true);

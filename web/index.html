@@ -94,8 +94,11 @@
         <label class="small">About you (age, injuries, which days you can train, goals)
           <textarea id="coach-profile" rows="3"></textarea></label>
         <label class="small">Model <select id="coach-model"></select></label>
-        <label class="small">Anthropic API key (stays on this device only)
+        <label class="small">Gemini API key, free from aistudio.google.com (stays on this device only)
+          <input id="coach-gkey" type="password" autocomplete="off" placeholder="AIza..."></label>
+        <label class="small">Anthropic API key, only for Claude models (stays on this device only)
           <input id="coach-key" type="password" autocomplete="off" placeholder="sk-ant-..."></label>
+        <p class="muted small">Privacy: on Gemini's free tier, Google may use your messages and data to improve its products, and human reviewers may read them. To avoid that, enable billing on your Google AI Studio project (then pay per use) or pick a Claude model.</p>
         <button id="coach-save">Save</button>
         <button id="coach-backup" class="ghost">Copy plan backup</button>
         <span id="coach-saved" class="muted small" hidden>Saved</span>

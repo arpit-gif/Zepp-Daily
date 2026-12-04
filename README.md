@@ -4,7 +4,7 @@ A personal training dashboard and AI coach fed by an Amazfit watch (Zepp) and St
 
 - **Every morning** a free GitHub Actions job pulls sleep stages, HRV, resting heart rate, stress, readiness, SpO2 and workouts from Zepp (and workouts from Strava), then writes a rule-based recovery summary.
 - **Your data stays private.** It is AES-256 encrypted with your passphrase before it is committed or published. The public site only serves the encrypted file, and it is decrypted in your browser or phone.
-- **AI coach.** In the app, a coach reads your data and your training plan, writes a daily note and answers questions in chat. It runs on your own Anthropic API key (pay as you go, about $1-2 a month on Sonnet), not on a Claude subscription. The rule-based summary keeps working without it.
+- **AI coach.** In the app, a coach reads your data and your training plan, writes a daily note and answers questions in chat. It runs on Google Gemini's free tier by default, and can be upgraded to paid Gemini or a Claude model in settings. It does not use any Claude subscription. The rule-based summary keeps working without it.
 - **Android app.** A sideloaded APK built by GitHub Actions, with a daily reminder notification. The same dashboard opens in any browser at `https://<user>.github.io/zepp-daily/`.
 
 ## One-time setup
@@ -23,7 +23,14 @@ A personal training dashboard and AI coach fed by an Amazfit watch (Zepp) and St
 3. **Pages**: Settings > Pages > Source: GitHub Actions.
 4. Run **Actions > Daily update > Run workflow** once. The first run back-fills 60 days.
 5. On your phone, open the **Latest Android app** release, download `DailyHealth.apk` and install it (allow "Install unknown apps" for your browser when asked).
-6. In the app, enter your passphrase. Then open **Coach settings**, paste your training plan and an Anthropic API key from [platform.claude.com](https://platform.claude.com) (Settings > API keys, after adding credit).
+6. In the app, enter your passphrase. Then open **Coach settings**, paste your training plan and a free Gemini API key from [Google AI Studio](https://aistudio.google.com) (Get API key).
+
+### Upgrading the coach
+
+- **Paid Gemini:** enable billing on the Google Cloud project behind your AI Studio key. Same key, same app, higher limits, and Google stops using your prompts to improve its products. You pay per use.
+- **Claude:** add credit and create a key at [platform.claude.com](https://platform.claude.com), paste it as the Anthropic key, and pick a Claude model. About $1-2 a month on Sonnet 5.5.
+
+Privacy: on Gemini's free tier, Google may use prompts and answers to improve its products and human reviewers may read them ([Gemini API terms](https://ai.google.dev/gemini/terms)). On paid Gemini they are not used for that ([logging policy](https://ai.google.dev/gemini-api/docs/logs-policy)). On the Claude API, conversation content is not retained by default ([API data retention](https://platform.claude.com/docs/en/build-with-claude/api-and-data-retention)).
 
 ### Strava (optional, recommended for workouts)
 
@@ -45,12 +52,12 @@ watch -> Zepp app -> Zepp cloud --\
 - `pipeline/strava.py` uses Strava's official API.
 - `pipeline/summary.py` compares last night with your own 30-day normal (HRV, resting HR), checks sleep and training load, and picks "Good to train", "Go easy" or "Recovery day".
 - `pipeline/coach.py` builds a compact Markdown export of 30 days of data for the AI coach and the "Copy for Claude" button.
-- `web/` is the dashboard; `web/coach.js` is the AI coach. The API key, plan and chat stay in the device's local storage and requests go straight to Anthropic.
+- `web/` is the dashboard; `web/coach.js` is the AI coach. API keys, plan and chat stay in the device's local storage, and requests go straight to Google or Anthropic. If the free quota of the main Gemini model runs out, it retries once on Gemini Flash-Lite.
 - `app/` wraps `web/` as an Android app with Capacitor.
 
 ## Costs
 
-Everything is free except the optional AI coach: GitHub Actions minutes (a run takes about a minute), GitHub Pages and Strava's API cost nothing. The coach uses Anthropic API credit: roughly $1-2 a month on Claude Sonnet 5.5 for a daily note plus regular chat, about $0.10 on Haiku 5.5.
+Everything is free by default: GitHub Actions minutes (a run takes about a minute), GitHub Pages, Strava's API and Gemini's free tier. Optional upgrades: paid Gemini (per use), or Claude, roughly $1-2 a month on Sonnet 5.5 for a daily note plus regular chat, about $0.10 on Haiku 5.5.
 
 ## Development
 
