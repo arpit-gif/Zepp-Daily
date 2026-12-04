@@ -12,22 +12,35 @@ from statistics import mean, pstdev
 SLEEP_TARGET_MIN = 7.5 * 60
 
 
+def num(v):
+    """Numbers from the watch can arrive as strings; anything unusable becomes None."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return v
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return int(f) if f.is_integer() else f
+
+
 def _series(days: dict, key_fn, end: date, n: int) -> list[float]:
     vals = []
     for i in range(1, n + 1):
         rec = days.get((end - timedelta(days=i)).isoformat())
-        v = key_fn(rec) if rec else None
-        if isinstance(v, (int, float)):
+        v = num(key_fn(rec)) if rec else None
+        if v is not None:
             vals.append(float(v))
     return vals
 
 
 def _hrv(rec):
-    return rec.get("hrv_ms") or rec.get("hrv_sdnn_ms")
+    return num(rec.get("hrv_ms")) or num(rec.get("hrv_sdnn_ms"))
 
 
 def _sleep_min(rec):
-    return (rec.get("sleep") or {}).get("asleep_min")
+    return num((rec.get("sleep") or {}).get("asleep_min"))
 
 
 def _fmt_hm(minutes: float) -> str:
@@ -75,7 +88,7 @@ def summarize(days: dict, workouts: list[dict], today: date) -> dict:
         metrics.append({"key": "hrv", "label": "HRV", "value": round(hrv), "unit": "ms", "status": "building baseline"})
 
     # Resting heart rate: 3+ bpm above normal is a classic strain/illness signal.
-    rhr = rec.get("rhr")
+    rhr = num(rec.get("rhr"))
     rhr_hist = _series(days, lambda r: r.get("rhr"), day, 30)
     if rhr is not None and len(rhr_hist) >= 5:
         base = mean(rhr_hist)
@@ -107,22 +120,23 @@ def summarize(days: dict, workouts: list[dict], today: date) -> dict:
             "debt_week": _fmt_hm(debt), "status": status,
         })
 
-    if rec.get("readiness") is not None:
-        r = rec["readiness"]
+    if num(rec.get("readiness")) is not None:
+        r = num(rec["readiness"])
         metrics.append({"key": "readiness", "label": "Readiness", "value": r, "unit": "/100",
                         "status": "low" if r < 50 else "good" if r >= 70 else "ok"})
 
     if rec.get("stress"):
-        avg = rec["stress"].get("avg")
+        avg = num(rec["stress"].get("avg"))
         if avg is not None:
             metrics.append({"key": "stress", "label": "Stress", "value": avg, "unit": "avg",
                             "status": "high" if avg >= 60 else "normal"})
             if avg >= 60:
                 flags.append("stress_high")
 
-    if rec.get("spo2"):
-        metrics.append({"key": "spo2", "label": "SpO2", "value": rec["spo2"], "unit": "%",
-                        "status": "low" if rec["spo2"] < 94 else "normal"})
+    spo2 = num(rec.get("spo2"))
+    if spo2:
+        metrics.append({"key": "spo2", "label": "SpO2", "value": spo2, "unit": "%",
+                        "status": "low" if spo2 < 94 else "normal"})
 
     # Training load: last 7 days vs your average week over the previous 4 weeks.
     load = training_load(workouts, day)
@@ -134,7 +148,7 @@ def summarize(days: dict, workouts: list[dict], today: date) -> dict:
             flags.append("load_high")
 
     yesterday = (day - timedelta(days=1)).isoformat()
-    steps = (days.get(yesterday) or {}).get("steps")
+    steps = num((days.get(yesterday) or {}).get("steps"))
     if steps:
         metrics.append({"key": "steps", "label": "Steps yesterday", "value": steps,
                         "status": "good" if steps >= 8000 else "ok"})
@@ -148,7 +162,7 @@ def summarize(days: dict, workouts: list[dict], today: date) -> dict:
 
 def training_load(workouts: list[dict], day: date) -> dict:
     def minutes(a: date, b: date) -> int:
-        return int(sum((w.get("duration_s") or 0) for w in workouts
+        return int(sum((num(w.get("duration_s")) or 0) for w in workouts
                        if a.isoformat() <= w.get("date", "") <= b.isoformat()) / 60)
 
     acute = minutes(day - timedelta(days=6), day)

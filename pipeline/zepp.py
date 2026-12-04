@@ -163,7 +163,7 @@ class ZeppClient:
             if not isinstance(v, dict):
                 continue
             d = self._local_date(v.get("startTime") or it.get("timestamp"))
-            vals = [s.get("sdnn") for s in v.get("samples") or [] if isinstance(s, dict)]
+            vals = [_num(s.get("sdnn")) for s in v.get("samples") or [] if isinstance(s, dict)]
             vals = [x for x in vals if isinstance(x, (int, float)) and 0 < x < NO_DATA]
             if d and vals:
                 buckets.setdefault(d, []).extend(vals)
@@ -175,7 +175,7 @@ class ZeppClient:
             d = self._local_date(it.get("timestamp") or it.get("time"))
             if d:
                 out[d] = {"avg": _clean(it.get("avgStress")), "max": _clean(it.get("maxStress")),
-                          "high_pct": it.get("highProportion")}
+                          "high_pct": _clean(it.get("highProportion"))}
         return out
 
     def spo2(self, start: date, end: date) -> dict[str, float]:
@@ -188,6 +188,7 @@ class ZeppClient:
                 val = extra.get("spo2") or extra.get("value")
             if val is None and it.get("subType") == "click":
                 val = it.get("score")
+            val = _num(val)
             if d and isinstance(val, (int, float)) and 70 <= val <= 100:
                 buckets.setdefault(d, []).append(val)
         return {d: round(sum(v) / len(v)) for d, v in buckets.items()}
@@ -197,7 +198,7 @@ class ZeppClient:
         for it in self._events("PaiHealthInfo", start, end, v2=False):
             d = self._local_date(it.get("timestamp") or it.get("time"))
             if d:
-                out[d] = {"daily": it.get("dailyPai"), "total": it.get("totalPai"),
+                out[d] = {"daily": _clean(it.get("dailyPai")), "total": _clean(it.get("totalPai")),
                           "rest_hr": _clean(it.get("restHr"))}
         return out
 
@@ -207,8 +208,8 @@ class ZeppClient:
             d = self._local_date(it.get("timestamp") or it.get("time"))
             v = _maybe_json(it.get("value"))
             samples = v.get("samples") if isinstance(v, dict) else None
-            totals = [s["total"] for s in samples or [] if isinstance(s, dict)
-                      and isinstance(s.get("total"), (int, float)) and s["total"] != NO_DATA]
+            totals = [_clean(s.get("total")) for s in samples or [] if isinstance(s, dict)]
+            totals = [t for t in totals if isinstance(t, (int, float))]
             if d and totals:
                 out[d] = {"max": max(totals), "min": min(totals), "last": totals[-1]}
         return out
@@ -318,7 +319,11 @@ def _num(v):
 
 
 def _clean(v):
-    return None if v in (None, NO_DATA, -1) else v
+    """Zepp sends many numbers as strings; convert them and drop "no data" sentinels."""
+    n = _num(v)
+    if n is None:
+        return v if isinstance(v, str) and v.strip() else None
+    return None if n in (NO_DATA, -1) else n
 
 
 def fetch_all(client: ZeppClient, start: date, end: date) -> tuple[dict[str, dict], list[dict]]:

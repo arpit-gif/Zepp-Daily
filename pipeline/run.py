@@ -41,6 +41,18 @@ def save(path: Path, obj, passphrase: str) -> None:
     path.write_text(crypto.encrypt_json(obj, passphrase))
 
 
+def normalize(v):
+    """Turn numeric strings (as Zepp sometimes sends them) into numbers, recursively."""
+    if isinstance(v, dict):
+        return {k: normalize(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [normalize(x) for x in v]
+    if isinstance(v, str):
+        n = summary.num(v)
+        return v if n is None else n
+    return v
+
+
 def merge_days(old: dict, new: dict) -> dict:
     out = dict(old)
     for d, rec in new.items():
@@ -112,12 +124,20 @@ def main() -> int:
             log.exception("Strava fetch failed")
             status["strava"] = f"error: {type(e).__name__}: {str(e)[:200]}"
 
+    hist["days"] = normalize(hist["days"])
     cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
     hist["days"] = {d: r for d, r in sorted(hist["days"].items()) if d >= cutoff}
     hist["workouts"] = [w for w in hist["workouts"] if w.get("date", "") >= cutoff]
     save(HISTORY, hist, passphrase)
 
-    report = summary.summarize(hist["days"], hist["workouts"], today)
+    try:
+        report = summary.summarize(hist["days"], hist["workouts"], today)
+    except Exception as e:  # never lose the dashboard over a summary bug
+        log.exception("Summary failed")
+        status["summary"] = f"error: {type(e).__name__}: {str(e)[:200]}"
+        report = {"date": today.isoformat(), "level": "unknown", "headline": "Summary unavailable today",
+                  "advice": "The data was fetched but the summary step failed. Charts below are up to date.",
+                  "metrics": [], "flags": []}
     coach_md = coach.build(hist["days"], hist["workouts"], report, today)
     payload = {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
