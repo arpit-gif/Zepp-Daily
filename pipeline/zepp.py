@@ -30,9 +30,11 @@ NO_DATA = 255  # sentinel Zepp uses for "no value"
 
 # Cloud sport type codes (from rolandsz/Mi-Fit-and-Zepp-workout-exporter). Unknown codes stay numeric.
 SPORT_TYPES = {
-    1: "Run", 6: "Walk", 8: "Treadmill", 9: "Ride", 10: "Indoor ride", 16: "Workout",
-    23: "Indoor rowing", 92: "Badminton",
+    1: "Run", 6: "Walk", 8: "Treadmill", 9: "Ride", 10: "Indoor ride", 14: "Pool swim", 16: "Workout",
+    21: "Rope skipping", 23: "Indoor rowing", 52: "Strength", 92: "Badminton",
 }
+RUN_TYPES = {1, 8}
+DETAIL_DAYS = 90  # full workout detail (splits, HR, route) is kept this long
 SLEEP_MODES = {4: "light", 5: "deep", 7: "awake", 8: "rem"}
 
 
@@ -232,7 +234,7 @@ class ZeppClient:
         (Actions logs of a public repository are public)."""
         def shape(v):
             if isinstance(v, dict):
-                return {k: shape(x) for k, x in list(v.items())[:40]}
+                return {k: shape(x) for k, x in list(v.items())[:200]}
             if isinstance(v, list):
                 return [shape(v[0]), f"x{len(v)}"] if v else []
             n = _num(v)
@@ -276,16 +278,35 @@ class ZeppClient:
                     desc[k] = shape(_maybe_json(v))
             log.info("probe detail type %s: %s", t, json.dumps(desc)[:4000])
 
-    def workouts(self, since: date, limit: int = 60) -> list[dict]:
-        j = self._get("/v1/sport/run/history.json",
-                      {"source": "run.mi.com", "userid": self.user_id, "limit": str(limit)})
-        data = j.get("data") or {}
-        items = data.get("summary") if isinstance(data, dict) else data
-        items = _maybe_json(items)
-        if isinstance(items, dict):
-            items = items.get("data")
+    def _history_rows(self, since: date, max_pages: int = 40) -> list[dict]:
+        """Workout index rows, newest first, paging back until `since`."""
+        rows, cursor = [], None
+        for _ in range(max_pages):
+            params = {"source": "run.mi.com", "userid": self.user_id, "limit": "100"}
+            if cursor:
+                params["trackid"] = cursor
+            j = self._get("/v1/sport/run/history.json", params)
+            data = j.get("data") or {}
+            items = _maybe_json(data.get("summary") if isinstance(data, dict) else data)
+            if isinstance(items, dict):
+                items = items.get("data")
+            items = [w for w in items or [] if isinstance(w, dict)]
+            rows += items
+            nxt = str(data.get("next", "-1")) if isinstance(data, dict) else "-1"
+            oldest = self._local_date(_num(items[-1].get("trackid"))) if items else None
+            if not items or nxt in ("-1", "", "None", cursor or "") or (oldest and oldest < since.isoformat()):
+                break
+            cursor = nxt
+        return rows
+
+    def detail(self, w: dict) -> dict:
+        tid, src = w["id"].removeprefix("zepp-"), w.get("zepp_source")
+        j = self._get("/v1/sport/run/detail.json", {"trackid": tid, "source": src or "run.mi.com"})
+        return parse_detail(j.get("data") if isinstance(j.get("data"), dict) else {})
+
+    def workouts(self, since: date) -> list[dict]:
         out = []
-        for w in items or []:
+        for w in self._history_rows(since):
             if not isinstance(w, dict):
                 continue
             start_ts = _num(w.get("trackid")) or _num(w.get("start_time"))
@@ -306,19 +327,140 @@ class ZeppClient:
                 "calories": _num(w.get("calorie")),
                 "avg_hr": _num(w.get("avg_heart_rate")),
                 "max_hr": _num(w.get("max_heart_rate")),
-                "training_effect": _num(w.get("te")),
+                "training_effect": _te(w.get("te")),
                 "elevation_gain_m": _num(w.get("altitude_ascend")),
                 "vo2_max": pick("VO2_max", "vo2_max", "vo2Max"),
                 "anaerobic_te": pick("anaerobic_te", "anaerobicTe", "anaerobic_training_effect"),
-                "training_load": pick("training_load", "trainingLoad", "sport_load", "exercise_load"),
+                "training_load": pick("exercise_load", "training_load", "trainingLoad", "sport_load"),
                 "recovery_h": pick("recovery_time", "recoveryTime"),
-                "avg_cadence": pick("avg_cadence", "avg_stride_frequency", "avg_step_frequency"),
+                "avg_cadence": pick("avg_cadence") or (pick("avg_frequency") if code in RUN_TYPES else None),
+                "avg_stride_cm": pick("avg_stride_length"),
+                "elevation_loss_m": pick("altitude_descend"),
                 "avg_pace_s_km": round(dur / dist * 1000) if dur and dist and dist > 100 else None,
+                "sport_code": code,
+                "zepp_source": w.get("source"),
+                "sets": parse_strength_groups(w.get("strength_training_group")),
             })
+            out[-1] = {k: v for k, v in out[-1].items() if v is not None}
         return out
 
 
 # ---------- parsing helpers (pure, unit tested) ----------
+
+def _te(v):
+    """Training effect arrives in tenths on some firmware (32 -> 3.2)."""
+    n = _clean(v)
+    if not isinstance(n, (int, float)) or n <= 0:
+        return None
+    return round(n / 10, 1) if n > 5 else n
+
+
+def _rows(packed) -> list[list[str]]:
+    if not isinstance(packed, str) or not packed.strip():
+        return []
+    return [seg.split(",") for seg in packed.strip().rstrip(";").split(";") if seg]
+
+
+def _int(x):
+    try:
+        return int(float(x))
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_strength_groups(raw) -> list[dict] | None:
+    """`strength_training_group`: one entry per set, with reps (`count`) and Zepp's exercise code."""
+    v = _maybe_json(raw)
+    if isinstance(v, str):
+        v = _maybe_json(v)
+    if not isinstance(v, list) or not v:
+        return None
+    sets = []
+    for e in v:
+        if isinstance(e, dict):
+            reps = _int(e.get("count", e.get("reps")))
+            code = e.get("actionType", e.get("action_type"))
+            sets.append({k: x for k, x in (("reps", reps), ("exercise", code)) if x not in (None, -1)})
+    return sets or None
+
+
+def parse_detail(d: dict) -> dict:
+    """Decode the packed, delta-encoded strings of a workout's detail into compact series.
+
+    - kilo_pace: one row per km: [0] km index, [1] seconds for that km, [2] end location (geohash,
+      dropped), [4] average heart rate.
+    - heart_rate: "dt,dhr" pairs, both cumulative from the first absolute pair.
+    - time + longitude_latitude: seconds since the previous point, and lat,lon in 1e-8 degrees
+      (first point absolute, then deltas).
+    - currentDistance: "dt,distance_cm" pairs, time cumulative, distance absolute.
+    - lap (strength): ~70 positional columns per set; [1] seconds, [4] heart rate, [21] weight,
+      [22] reps, [28] exercise code.
+    """
+    out: dict = {}
+    splits = []
+    for r in _rows(d.get("kilo_pace")):
+        sec = _int(r[1]) if len(r) > 1 else None
+        if sec and sec > 0:
+            hr = _int(r[4]) if len(r) > 4 else None
+            splits.append({"km": (_int(r[0]) or 0) + 1, "s": sec, **({"hr": hr} if hr and hr > 0 else {})})
+    if splits:
+        out["splits"] = splits
+
+    hr, t, h = [], 0, 0
+    for r in _rows(d.get("heart_rate")):
+        if len(r) < 2:
+            continue
+        dt, dh = _int(r[0]) or 0, _int(r[1]) or 0
+        t, h = t + dt, h + dh
+        if 25 < h < 230 and (not hr or t - hr[-1][0] >= 15):
+            hr.append([t, h])
+    if len(hr) > 1:
+        out["hr"] = hr
+
+    dist, t = [], 0
+    for r in _rows(d.get("currentDistance")):
+        if len(r) < 2:
+            continue
+        t += _int(r[0]) or 0
+        cm = _int(r[1])
+        if cm is not None and cm >= 0 and (not dist or t - dist[-1][0] >= 30):
+            dist.append([t, round(cm / 100)])
+    if len(dist) > 1:
+        out["dist"] = dist
+
+    pts, lat, lon = [], 0, 0
+    for i, r in enumerate(_rows(d.get("longitude_latitude"))):
+        if len(r) < 2:
+            continue
+        a, b = _int(r[0]), _int(r[1])
+        if a is None or b is None:
+            continue
+        lat, lon = (a, b) if i == 0 else (lat + a, lon + b)
+        pts.append([round(lat / 1e8, 5), round(lon / 1e8, 5)])
+    pts = [p for p in pts if -90 <= p[0] <= 90 and -180 <= p[1] <= 180 and p != [0, 0]]
+    if len(pts) > 1:
+        step = max(1, len(pts) // 400)
+        out["route"] = pts[::step] + ([pts[-1]] if (len(pts) - 1) % step else [])
+
+    sets = []
+    for r in _rows(d.get("lap")):
+        if len(r) < 29:
+            continue
+        reps = _int(r[22])
+        if not reps or reps <= 0:
+            continue
+        s = {"reps": reps, "s": _int(r[1]), "hr": _int(r[4]), "exercise": _int(r[28])}
+        try:
+            w = float(r[21])
+            if w > 0:
+                s["kg"] = w
+        except ValueError:
+            pass
+        sets.append({k: v for k, v in s.items() if v not in (None, -1, 0) or k == "exercise"})
+    if sets:
+        out["sets"] = sets
+    return out
+
 
 def parse_sleep(slp: dict) -> dict | None:
     """Decode Zepp's `slp` block. Stage minutes are inclusive (stop - start + 1)."""
@@ -396,7 +538,7 @@ def _clean(v):
     return None if n in (NO_DATA, -1) else n
 
 
-def fetch_all(client: ZeppClient, start: date, end: date) -> tuple[dict[str, dict], list[dict]]:
+def fetch_all(client: ZeppClient, start: date, end: date, workouts_since: date | None = None) -> tuple[dict[str, dict], list[dict]]:
     """Fetch every source for the window and merge into per-day records."""
     days = client.daily(start, end)
     # Events are fetched one day wider so a night that starts the day before is included.
@@ -423,9 +565,23 @@ def fetch_all(client: ZeppClient, start: date, end: date) -> tuple[dict[str, dic
             put(d, "rhr", v.get("rest_hr"))
     for d, v in client.body_charge(ev_start, end).items():
         put(d, "body_charge", v)
-    for d, v in client.lactate_threshold(start - timedelta(days=60), end).items():
+    for d, v in client.lactate_threshold(start, end).items():
         put(d, "lactate_threshold", v)
     for d, rec in days.items():
         if "rhr" not in rec and rec.get("sleep", {}).get("rhr"):
             rec["rhr"] = rec["sleep"]["rhr"]
-    return days, client.workouts(start)
+    return days, client.workouts(workouts_since or start)
+
+
+def add_details(client: ZeppClient, workouts: list[dict], today: date, max_fetch: int = 12) -> int:
+    """Fetch splits/HR/route/sets for recent workouts that don't have them yet. Returns count fetched."""
+    cutoff = (today - timedelta(days=DETAIL_DAYS)).isoformat()
+    todo = [w for w in workouts if w.get("source") == "zepp" and "detail" not in w and w.get("date", "") >= cutoff]
+    n = 0
+    for w in todo[:max_fetch]:
+        try:
+            w["detail"] = client.detail(w)
+            n += 1
+        except (ZeppError, requests.RequestException, KeyError) as e:
+            log.warning("detail for %s failed: %s", w.get("id"), type(e).__name__)
+    return n
