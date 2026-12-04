@@ -248,8 +248,33 @@ class ZeppClient:
         rows = _maybe_json(data.get("summary") if isinstance(data, dict) else data)
         if isinstance(rows, dict):
             rows = rows.get("data")
-        for w in (rows or [])[:1]:
-            log.info("probe workout fields: %s", json.dumps(shape(w))[:3000])
+        j = self._get("/v1/sport/run/history.json", {"source": "run.mi.com", "userid": self.user_id, "limit": "60"})
+        data = j.get("data") or {}
+        rows = _maybe_json(data.get("summary") if isinstance(data, dict) else data)
+        if isinstance(rows, dict):
+            rows = rows.get("data")
+        seen = set()
+        for w in rows or []:
+            t = w.get("type")
+            if t in seen:
+                continue
+            seen.add(t)
+            extra = {k: shape(_maybe_json(w[k])) for k in w if k in ("strength_training_group", "add_info", "pb", "child_list")}
+            log.info("probe workout type %s fields: %s extra: %s", t, json.dumps(shape(w))[:4000], json.dumps(extra)[:1500])
+            try:
+                det = self._get("/v1/sport/run/detail.json", {"trackid": w.get("trackid"), "source": w.get("source")})
+            except Exception as e:  # noqa: BLE001
+                log.info("probe detail type %s failed: %s", t, type(e).__name__)
+                continue
+            dd = det.get("data") if isinstance(det.get("data"), dict) else {}
+            desc = {}
+            for k, v in dd.items():
+                if isinstance(v, str) and (";" in v or "," in v):
+                    segs = [x for x in v.split(";") if x]
+                    desc[k] = f"packed segs={len(segs)} cols={[len(x.split(',')) for x in segs[:3]]}"
+                else:
+                    desc[k] = shape(_maybe_json(v))
+            log.info("probe detail type %s: %s", t, json.dumps(desc)[:4000])
 
     def workouts(self, since: date, limit: int = 60) -> list[dict]:
         j = self._get("/v1/sport/run/history.json",
