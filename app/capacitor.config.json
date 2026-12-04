@@ -1,0 +1,9 @@
+{
+  "appId": "io.github.arpitgif.dailyhealth",
+  "appName": "Daily Health",
+  "webDir": "www",
+  "android": { "allowMixedContent": false },
+  "plugins": {
+    "LocalNotifications": { "iconColor": "#34d399" }
+  }
+}

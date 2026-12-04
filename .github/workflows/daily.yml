@@ -1,0 +1,73 @@
+name: Daily update
+
+on:
+  schedule:
+    # Twice a day so a late watch sync is still picked up. Times are UTC;
+    # 01:30 and 05:30 UTC are 07:00 and 11:00 in India (IST).
+    - cron: "30 1 * * *"
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: daily-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Fetch data and build summary
+        id: fetch
+        continue-on-error: true
+        env:
+          DATA_PASSPHRASE: ${{ secrets.DATA_PASSPHRASE }}
+          ZEPP_EMAIL: ${{ secrets.ZEPP_EMAIL }}
+          ZEPP_PASSWORD: ${{ secrets.ZEPP_PASSWORD }}
+          STRAVA_CLIENT_ID: ${{ secrets.STRAVA_CLIENT_ID }}
+          STRAVA_CLIENT_SECRET: ${{ secrets.STRAVA_CLIENT_SECRET }}
+          COACH_LINK_TOKEN: ${{ secrets.COACH_LINK_TOKEN }}
+          TIMEZONE: ${{ vars.TIMEZONE || 'UTC' }}
+        run: python -m pipeline.run
+
+      - name: Save encrypted history
+        if: always()
+        run: |
+          git config user.name "zepp-daily bot"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/*.enc 2>/dev/null || true
+          if ! git diff --cached --quiet; then
+            git commit -m "Update encrypted health data"
+            git push
+          fi
+
+      - uses: actions/upload-pages-artifact@v3
+        if: always() && hashFiles('public/data.enc') != ''
+        with:
+          path: public
+
+      - id: deploy
+        if: always() && hashFiles('public/data.enc') != ''
+        uses: actions/deploy-pages@v4
+
+      - name: Report fetch failure
+        if: steps.fetch.outcome == 'failure'
+        run: |
+          echo "::error::Fetching data failed. The dashboard still shows the last good data. See the 'Fetch data' step log."
+          exit 1

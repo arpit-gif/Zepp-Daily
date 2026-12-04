@@ -1,0 +1,17 @@
+{
+  "name": "daily-health-app",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Android wrapper for the Daily Health dashboard",
+  "scripts": {
+    "prepare-web": "rm -rf www && cp -r ../web www"
+  },
+  "dependencies": {
+    "@capacitor/android": "8.6.2",
+    "@capacitor/core": "8.6.2",
+    "@capacitor/local-notifications": "8.3.1"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.2"
+  }
+}
