@@ -20,14 +20,17 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import ai_coach, coach, crypto, strava, summary, zepp
+from . import ai_coach, coach, crypto, insights, strava, summary, zepp
 
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "data" / "history.enc"
 STRAVA_STATE = ROOT / "data" / "strava.enc"
 PLAN = ROOT / "data" / "plan.enc"  # written by the app when you save or change your plan
 SITE = ROOT / "public"
-KEEP_DAYS = 400
+KEEP_DAYS = 730          # daily health records (sleep, HRV, ...)
+KEEP_WORKOUT_DAYS = 365  # workout summaries; full detail only for zepp.DETAIL_DAYS
+BACKFILL_CHUNK = 120     # older daily data is filled in this many days per run
+SHOW_DAYS = 365          # days and workouts sent to the app
 
 log = logging.getLogger("zepp-daily")
 
@@ -64,7 +67,8 @@ def merge_days(old: dict, new: dict) -> dict:
 
 def merge_workouts(old: list, new: list) -> list:
     by_id = {w["id"]: w for w in old}
-    by_id.update({w["id"]: w for w in new})
+    for w in new:  # keep fields fetched earlier (detail, coach feedback) when a workout is re-fetched
+        by_id[w["id"]] = {**by_id.get(w["id"], {}), **w}
     ws = sorted(by_id.values(), key=lambda w: w.get("start", ""), reverse=True)
     # A workout recorded by the watch usually appears in both Zepp and Strava. Keep the
     # Strava copy (richer: name, link) when both start within 3 minutes of each other.
@@ -82,6 +86,21 @@ def merge_workouts(old: list, new: list) -> list:
     return [w for w in ws if not dup(w)]
 
 
+def apply_set_edits(workouts: list[dict], edits: dict) -> None:
+    """Weights you add in the app (per workout, per set) override what the watch recorded."""
+    for w in workouts:
+        e = edits.get(w.get("id"))
+        sets = (w.get("detail") or {}).get("sets") or w.get("sets")
+        if not e or not sets:
+            continue
+        for i, s in enumerate(sets):
+            if i < len(e) and isinstance(e[i], dict):
+                if e[i].get("kg") not in (None, ""):
+                    s["kg"] = float(e[i]["kg"])
+                if e[i].get("exercise") not in (None, ""):
+                    s["exercise"] = e[i]["exercise"]
+
+
 def main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     passphrase = os.environ.get("DATA_PASSPHRASE")
@@ -92,9 +111,12 @@ def main() -> int:
     today = datetime.now(ZoneInfo(tz)).date()
 
     hist = load(HISTORY, passphrase, {"days": {}, "workouts": []})
+    for k in ("weeks", "months", "records", "backfill"):
+        hist.setdefault(k, {})
     first_run = not hist["days"]
     back = int(os.environ.get("BACKFILL_DAYS", "60")) if first_run else 4
     start = today - timedelta(days=back)
+    oldest_wanted = today - timedelta(days=KEEP_DAYS)
     status = {"zepp": "not configured", "strava": "not configured"}
 
     if os.environ.get("ZEPP_EMAIL") and os.environ.get("ZEPP_PASSWORD"):
@@ -103,10 +125,28 @@ def main() -> int:
             client.login()
             if os.environ.get("ZEPP_PROBE"):
                 client.probe(today - timedelta(days=90), today)
-            new_days, new_workouts = zepp.fetch_all(client, start, today)
+            # Workout history is read back a full year once; after that only recent ones.
+            w_since = None if hist["backfill"].get("workouts") else today - timedelta(days=KEEP_WORKOUT_DAYS)
+            new_days, new_workouts = zepp.fetch_all(client, start, today, w_since)
             hist["days"] = merge_days(hist["days"], new_days)
             hist["workouts"] = merge_workouts(hist["workouts"], new_workouts)
-            status["zepp"] = f"ok, {len(new_days)} days"
+            hist["backfill"]["workouts"] = True
+            # Fill in older daily data a chunk at a time, until two years or Zepp has nothing older.
+            if not hist["backfill"].get("days_done") and hist["days"]:
+                earliest = date.fromisoformat(min(hist["days"]))
+                if earliest <= oldest_wanted:
+                    hist["backfill"]["days_done"] = True
+                else:
+                    b_end = earliest - timedelta(days=1)
+                    b_start = max(oldest_wanted, b_end - timedelta(days=BACKFILL_CHUNK - 1))
+                    old_days, _ = zepp.fetch_all(client, b_start, b_end, today)
+                    old_days = {d: r for d, r in old_days.items() if r}
+                    hist["days"] = merge_days(hist["days"], old_days)
+                    if not old_days:
+                        hist["backfill"]["days_done"] = True
+                    log.info("Backfilled %d older days (%s to %s)", len(old_days), b_start, b_end)
+            n_detail = zepp.add_details(client, hist["workouts"], today)
+            status["zepp"] = f"ok, {len(new_days)} days, {n_detail} workout details"
         except Exception as e:  # keep yesterday's data rather than failing the page
             log.exception("Zepp fetch failed")
             status["zepp"] = f"error: {type(e).__name__}: {str(e)[:200]}"
@@ -129,9 +169,32 @@ def main() -> int:
             status["strava"] = f"error: {type(e).__name__}: {str(e)[:200]}"
 
     hist["days"] = normalize(hist["days"])
+    plan = {"plan": "", "profile": "", "updated": None}
+    try:
+        plan.update(load(PLAN, passphrase, {}))
+    except Exception as e:
+        log.exception("Could not read the saved plan")
+        status["plan"] = f"error: {type(e).__name__}"
+    apply_set_edits(hist["workouts"], plan.get("set_edits") or {})
+
+    # Fold everything into long-term data points before old workouts age out.
+    try:
+        hist["weeks"] = insights.update_weeks(hist["weeks"], hist["workouts"])
+        hist["months"] = insights.update_months(hist["months"], hist["days"], hist["workouts"])
+        hist["records"] = insights.update_records(hist["records"], hist["workouts"], hist["weeks"],
+                                                  plan.get("exercise_names") or {})
+    except Exception as e:
+        log.exception("Insights failed")
+        status["insights"] = f"error: {type(e).__name__}: {str(e)[:200]}"
+
     cutoff = (today - timedelta(days=KEEP_DAYS)).isoformat()
+    w_cutoff = (today - timedelta(days=KEEP_WORKOUT_DAYS)).isoformat()
+    d_cutoff = (today - timedelta(days=zepp.DETAIL_DAYS)).isoformat()
     hist["days"] = {d: r for d, r in sorted(hist["days"].items()) if d >= cutoff}
-    hist["workouts"] = [w for w in hist["workouts"] if w.get("date", "") >= cutoff]
+    hist["workouts"] = [w for w in hist["workouts"] if w.get("date", "") >= w_cutoff]
+    for w in hist["workouts"]:
+        if w.get("date", "") < d_cutoff:
+            w.pop("detail", None)
     save(HISTORY, hist, passphrase)
 
     try:
@@ -144,12 +207,6 @@ def main() -> int:
                   "metrics": [], "flags": []}
     coach_md = coach.build(hist["days"], hist["workouts"], report, today)
 
-    plan = {"plan": "", "profile": "", "updated": None}
-    try:
-        plan.update(load(PLAN, passphrase, {}))
-    except Exception as e:
-        log.exception("Could not read the saved plan")
-        status["plan"] = f"error: {type(e).__name__}"
     note = None
     try:
         note = ai_coach.daily_note(coach_md, plan["plan"], plan["profile"], today)
@@ -158,13 +215,24 @@ def main() -> int:
     except Exception as e:  # the dashboard still works without the note
         log.exception("Coach note failed")
         status["coach"] = f"error: {type(e).__name__}: {str(e)[:200]}"
+    try:  # feedback on the newest workout, so a "Refresh now" after training gets a coach reply
+        fb = ai_coach.workout_feedback(hist["workouts"], coach_md, plan["plan"], plan["profile"], today)
+        if fb:
+            save(HISTORY, hist, passphrase)
+    except Exception as e:
+        log.exception("Workout feedback failed")
+        status["feedback"] = f"error: {type(e).__name__}: {str(e)[:200]}"
+    show = (today - timedelta(days=SHOW_DAYS)).isoformat()
     payload = {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "timezone": tz,
         "status": status,
         "summary": report,
-        "days": {d: r for d, r in hist["days"].items() if d >= (today - timedelta(days=120)).isoformat()},
-        "workouts": [w for w in hist["workouts"] if w.get("date", "") >= (today - timedelta(days=120)).isoformat()],
+        "days": {d: r for d, r in hist["days"].items() if d >= show},
+        "workouts": [w for w in hist["workouts"] if w.get("date", "") >= show],
+        "weeks": hist["weeks"],
+        "months": hist["months"],
+        "records": hist["records"],
         "coach_md": coach_md,
         "plan": plan,
         "coach_note": note,

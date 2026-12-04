@@ -23,7 +23,7 @@ A personal training dashboard and AI coach fed by an Amazfit watch (Zepp) and St
 4. Run **Actions > Daily update > Run workflow** once. The first run back-fills 60 days.
 5. On your phone, open the **Latest Android app** release, download `DailyHealth.apk` and install it (allow "Install unknown apps" for your browser when asked).
 6. Add a repository secret `GEMINI_API_KEY` with a free key from [Google AI Studio](https://aistudio.google.com) (Get API key). The daily job then writes your coaching note every morning, with no device open.
-7. In the app, enter your passphrase. Open **Coach settings**, paste your training plan, and add a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to this repository with **Contents: read and write**, so the plan is saved (encrypted, in `data/plan.enc`) for all your devices and the daily note. Add the Gemini key there too if you want to chat from that device.
+7. In the app, enter your passphrase. Open **Coach settings**, paste your training plan, and add a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) limited to this repository with **Contents: read and write** and **Actions: read and write**. It saves your plan and strength weights (encrypted, in `data/plan.enc`) for all your devices and the daily job, and powers the **Refresh** button, which runs the update on demand (about 2 minutes) and gets coach feedback on the workout you just finished. Add the Gemini key there too if you want to chat from that device.
 
 ### Upgrading the coach
 
@@ -55,6 +55,14 @@ watch -> Zepp app -> Zepp cloud --\
 - `pipeline/ai_coach.py` writes the daily coaching note during the scheduled run (`COACH_MODEL`, default `gemini-3.8-flash`), using your saved plan from `data/plan.enc`.
 - `web/` is the dashboard; `web/coach.js` shows the note and runs chat. Chat keys and the GitHub token stay in the device's local storage, and chat requests go straight to Google or Anthropic. If the free quota of the main Gemini model runs out, it retries once on Gemini Flash-Lite.
 - `app/` wraps `web/` as an Android app with Capacitor.
+
+## What is kept
+
+- Daily health data (sleep, HRV, resting HR, stress, readiness, lactate threshold): 2 years. Older days are filled in 120 days per run after the first.
+- Workouts: summaries for 1 year, full detail (per-km splits, heart rate, route, strength sets) for 90 days.
+- Kept forever as small data points: personal records (fastest 1/5/10 km and half, longest run, biggest week, best VO2 max, heaviest lifts), weekly totals and monthly trends.
+
+Route maps use CARTO map tiles, so the tile server sees which map area your phone or laptop loads.
 
 ## Costs
 

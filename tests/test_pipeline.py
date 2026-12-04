@@ -236,3 +236,69 @@ def test_run_survives_coach_failure(tmp_path, monkeypatch):
     assert run.main() == 0
     payload = crypto.decrypt_json((tmp_path / "public" / "data.enc").read_text(), "pw")
     assert payload["coach_note"] is None and payload["status"]["coach"].startswith("error")
+
+
+def test_parse_detail_splits_hr_route_sets():
+    d = {
+        "kilo_pace": "0,330,abc123defg,-1,150,330;1,320,abc123defh,-1,155,650;2,200,x,-1,0,850",
+        "heart_rate": "0,100;15,10;15,5;5,1",
+        "currentDistance": "0,0;30,10000;30,20000",
+        "longitude_latitude": "2850000000,7700000000;100,-200;100,-200",
+        "lap": ";".join(",".join(["30" if i == 1 else "120" if i == 4 else "20.5" if i == 21 else "12" if i == 22
+                                  else "7" if i == 28 else "0" for i in range(70)]) for _ in range(2)),
+    }
+    out = zepp.parse_detail(d)
+    assert out["splits"][0] == {"km": 1, "s": 330, "hr": 150} and "hr" not in out["splits"][2]
+    assert out["hr"] == [[0, 100], [15, 110], [30, 115]]
+    assert out["dist"] == [[0, 0], [30, 100], [60, 200]]
+    assert out["route"][0] == [28.5, 77.0] and len(out["route"]) == 3
+    assert out["sets"] == [{"reps": 12, "s": 30, "hr": 120, "exercise": 7, "kg": 20.5}] * 2
+
+
+def test_strength_groups_and_te():
+    assert zepp.parse_strength_groups('[{"count":12,"actionType":3},{"count":10}]') == [
+        {"reps": 12, "exercise": 3}, {"reps": 10}]
+    assert zepp._te("32") == 3.2 and zepp._te(2.5) == 2.5 and zepp._te("-1") is None
+
+
+def test_best_effort_and_records():
+    from pipeline import insights
+    w = {"id": "a", "type": "Run", "date": "2026-12-01", "distance_m": 6200, "duration_s": 1900,
+         "detail": {"splits": [{"km": i + 1, "s": s} for i, s in enumerate([320, 300, 310, 305, 315, 330, 90])]}}
+    assert insights.best_effort(w, 1) == 300
+    assert insights.best_effort(w, 5) == 300 + 310 + 305 + 315 + 320  # best 5 consecutive of the first 6
+    assert insights.best_effort(w, 10) is None
+    weeks = insights.update_weeks({}, [w])
+    assert weeks["2026-11-30"]["run_m"] == 6200 and weeks["2026-11-30"]["runs"] == 1
+    rec = insights.update_records({}, [w], weeks)
+    assert rec["best_1k"]["value"] == 300 and rec["longest_run_m"]["value"] == 6200
+    # A slower later run never replaces a record.
+    slow = dict(w, id="b", detail={"splits": [{"km": 1, "s": 400}]})
+    assert insights.update_records(rec, [slow], weeks)["best_1k"]["id"] == "a"
+
+
+def test_old_weeks_survive_after_workouts_age_out():
+    from pipeline import insights
+    weeks = {"2025-01-06": {"run_m": 30000, "workouts": 4}}
+    w = {"id": "x", "type": "Run", "date": "2026-12-01", "distance_m": 5000, "duration_s": 1500}
+    out = insights.update_weeks(weeks, [w])
+    assert out["2025-01-06"]["run_m"] == 30000 and out["2026-11-30"]["run_m"] == 5000
+
+
+def test_merge_keeps_detail_and_set_edits_apply():
+    old = [{"id": "zepp-1", "source": "zepp", "start": "2026-12-01T07:00", "detail": {"sets": [{"reps": 10}]}}]
+    new = [{"id": "zepp-1", "source": "zepp", "start": "2026-12-01T07:00", "avg_hr": 120}]
+    merged = run.merge_workouts(old, new)
+    assert merged[0]["detail"]["sets"] == [{"reps": 10}] and merged[0]["avg_hr"] == 120
+    run.apply_set_edits(merged, {"zepp-1": [{"kg": "22.5", "exercise": "Squat"}]})
+    assert merged[0]["detail"]["sets"][0] == {"reps": 10, "kg": 22.5, "exercise": "Squat"}
+
+
+def test_workout_feedback_once(monkeypatch):
+    from pipeline import ai_coach
+    monkeypatch.setattr(ai_coach, "_ask", lambda system, ask: ("Nice even pacing.", "m"))
+    ws = [{"id": "a", "type": "Run", "date": "2026-12-04", "start": "2026-12-04T07:00", "distance_m": 5000,
+           "detail": {"splits": [{"km": 1, "s": 300, "hr": 150}]}}]
+    assert ai_coach.workout_feedback(ws, "", "", "", date(2026, 12, 4))["text"] == "Nice even pacing."
+    assert ai_coach.workout_feedback(ws, "", "", "", date(2026, 12, 4)) is None
+    assert "km 1 5:00/km HR 150" in ai_coach.describe_workout(ws[0])
