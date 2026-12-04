@@ -214,6 +214,43 @@ class ZeppClient:
                 out[d] = {"max": max(totals), "min": min(totals), "last": totals[-1]}
         return out
 
+    def lactate_threshold(self, start: date, end: date) -> dict[str, dict]:
+        """Lactate threshold heart rate (bpm) and pace (seconds per km), estimated by the watch after runs."""
+        out = {}
+        for it in self._events("LactateThreshold", start, end, "summary"):
+            val = _maybe_json(it.get("value")) if isinstance(it, dict) else None
+            samples = (val or {}).get("samples") if isinstance(val, dict) else None
+            for smp in samples or ([val] if isinstance(val, dict) else []):
+                d = smp.get("dateString") or self._local_date(it.get("timestamp"))
+                hr, pace = _clean(smp.get("lactateThresholdHr")), _clean(smp.get("lactateThresholdPace"))
+                if d and (hr or pace):
+                    out[d] = {k: v for k, v in (("hr", hr), ("pace_s_km", pace)) if isinstance(v, (int, float)) and v > 0}
+        return out
+
+    def probe(self, start: date, end: date) -> None:
+        """Log which performance fields this account returns: names and types only, never values
+        (Actions logs of a public repository are public)."""
+        def shape(v):
+            if isinstance(v, dict):
+                return {k: shape(x) for k, x in list(v.items())[:40]}
+            if isinstance(v, list):
+                return [shape(v[0]), f"x{len(v)}"] if v else []
+            n = _num(v)
+            return "unset" if n in (-1, 255) else type(v).__name__
+        for et, sub in [("LactateThreshold", "summary"), ("VO2Max", None), ("Vo2Max", "summary"), ("vo2max", None),
+                        ("TrainingLoad", "summary"), ("TrainingStatus", "summary"), ("RecoveryTime", "summary"),
+                        ("SportLoad", None), ("DailyHealth", "summary"), ("RespiratoryRate", None)]:
+            items = self._events(et, start, end, sub)
+            log.info("probe event %s/%s: %d items %s", et, sub, len(items),
+                     json.dumps(shape(_maybe_json(items[0].get("value")) if items and isinstance(items[0], dict) else None))[:600])
+        j = self._get("/v1/sport/run/history.json", {"source": "run.mi.com", "userid": self.user_id, "limit": "5"})
+        data = j.get("data") or {}
+        rows = _maybe_json(data.get("summary") if isinstance(data, dict) else data)
+        if isinstance(rows, dict):
+            rows = rows.get("data")
+        for w in (rows or [])[:1]:
+            log.info("probe workout fields: %s", json.dumps(shape(w))[:3000])
+
     def workouts(self, since: date, limit: int = 60) -> list[dict]:
         j = self._get("/v1/sport/run/history.json",
                       {"source": "run.mi.com", "userid": self.user_id, "limit": str(limit)})
@@ -231,6 +268,8 @@ class ZeppClient:
             if not d or d < since.isoformat():
                 continue
             code = _num(w.get("type"))
+            pick = lambda *ks: next((v for v in (_clean(w.get(k)) for k in ks) if isinstance(v, (int, float)) and v > 0), None)  # noqa: E731
+            dur, dist = _num(w.get("run_time")), _num(w.get("dis"))
             out.append({
                 "id": f"zepp-{w.get('trackid')}",
                 "source": "zepp",
@@ -244,6 +283,12 @@ class ZeppClient:
                 "max_hr": _num(w.get("max_heart_rate")),
                 "training_effect": _num(w.get("te")),
                 "elevation_gain_m": _num(w.get("altitude_ascend")),
+                "vo2_max": pick("VO2_max", "vo2_max", "vo2Max"),
+                "anaerobic_te": pick("anaerobic_te", "anaerobicTe", "anaerobic_training_effect"),
+                "training_load": pick("training_load", "trainingLoad", "sport_load", "exercise_load"),
+                "recovery_h": pick("recovery_time", "recoveryTime"),
+                "avg_cadence": pick("avg_cadence", "avg_stride_frequency", "avg_step_frequency"),
+                "avg_pace_s_km": round(dur / dist * 1000) if dur and dist and dist > 100 else None,
             })
         return out
 
@@ -353,6 +398,8 @@ def fetch_all(client: ZeppClient, start: date, end: date) -> tuple[dict[str, dic
             put(d, "rhr", v.get("rest_hr"))
     for d, v in client.body_charge(ev_start, end).items():
         put(d, "body_charge", v)
+    for d, v in client.lactate_threshold(start - timedelta(days=60), end).items():
+        put(d, "lactate_threshold", v)
     for d, rec in days.items():
         if "rhr" not in rec and rec.get("sleep", {}).get("rhr"):
             rec["rhr"] = rec["sleep"]["rhr"]

@@ -101,6 +101,8 @@ def main() -> int:
         try:
             client = zepp.ZeppClient(os.environ["ZEPP_EMAIL"], os.environ["ZEPP_PASSWORD"], tz)
             client.login()
+            if os.environ.get("ZEPP_PROBE"):
+                client.probe(today - timedelta(days=90), today)
             new_days, new_workouts = zepp.fetch_all(client, start, today)
             hist["days"] = merge_days(hist["days"], new_days)
             hist["workouts"] = merge_workouts(hist["workouts"], new_workouts)
