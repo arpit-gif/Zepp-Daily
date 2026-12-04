@@ -25,9 +25,8 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    outputs:
+      built: ${{ steps.site.outputs.built }}
     steps:
       - uses: actions/checkout@v4
 
@@ -73,12 +72,30 @@ jobs:
         with:
           path: public
 
-      - id: deploy
+      - id: site
         if: always() && hashFiles('public/data.enc') != ''
-        uses: actions/deploy-pages@v4
+        run: echo "built=true" >> "$GITHUB_OUTPUT"
 
       - name: Report fetch failure
         if: steps.fetch.outcome == 'failure'
         run: |
           echo "::error::Fetching data failed. The dashboard still shows the last good data. See the 'Fetch data' step log."
           exit 1
+
+  # Separate job so a Pages hiccup can be retried without fetching from Zepp again.
+  deploy:
+    needs: update
+    if: always() && needs.update.outputs.built == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.second.outputs.page_url || steps.first.outputs.page_url }}
+    steps:
+      - id: first
+        uses: actions/deploy-pages@v4
+        continue-on-error: true
+      - if: steps.first.outcome == 'failure'
+        run: sleep 60
+      - id: second
+        if: steps.first.outcome == 'failure'
+        uses: actions/deploy-pages@v4
