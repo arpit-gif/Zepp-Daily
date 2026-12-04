@@ -1,14 +1,16 @@
-/* AI coach: daily plan-aware note + chat, running on your own device.
+/* AI coach: daily plan-aware note + chat.
  *
- * The API key, your training plan and the chat history stay on this device (local storage).
- * Requests go straight from the app to the AI provider (Google Gemini or Anthropic); nothing passes through GitHub.
+ * The daily note is written by the scheduled GitHub job (GEMINI_API_KEY secret), so it is ready
+ * without opening any device. Your plan is saved encrypted in the repo (data/plan.enc) so every
+ * device and the daily job share it; saving needs a GitHub token on the device (Coach settings).
+ * Chat runs on the device with the API key stored in local storage, straight to the AI provider.
  * Privacy: on Gemini's free tier Google may use prompts and answers to improve its products and
  * human reviewers may read them. Enabling billing on the Google project, or switching to a Claude
  * model, avoids that.
  * Plain fetch is used because this page has no build step to bundle an SDK.
  */
 (() => {
-  const K = { key: "coach-api-key", gkey: "coach-gemini-key", model: "coach-model", plan: "coach-plan", chat: "coach-chat", note: "coach-note", profile: "coach-profile" };
+  const K = { key: "coach-api-key", gkey: "coach-gemini-key", model: "coach-model", plan: "coach-plan", chat: "coach-chat", note: "coach-note", profile: "coach-profile", planAt: "coach-plan-updated", gh: "coach-github-token" };
   // Gemini works on Google's free tier; Claude models need prepaid Anthropic API credit.
   const MODELS = [
     ["gemini-3.8-flash", "Gemini 3.8 Flash (free tier)"],
@@ -34,6 +36,48 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
 - When the athlete agrees to a plan change, end your reply with the full updated plan inside <plan>...</plan> tags so the app can save it.`;
 
   let data = null;
+  const todayISO = () => new Date().toLocaleDateString("en-CA"); // YYYY-MM-DD in local time
+
+  // ---------- plan sync (encrypted file in the repo) ----------
+  function repo() {
+    if (window.ZEPP_REPO) return window.ZEPP_REPO;
+    const m = location.hostname.match(/^([^.]+)\.github\.io$/);
+    const name = location.pathname.split("/").filter(Boolean)[0];
+    return m && name ? `${m[1]}/${name}` : "";
+  }
+  const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+  async function encrypt(obj, passphrase) {
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 250000;
+    const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(passphrase), "PBKDF2", false, ["deriveKey"]);
+    const key = await crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: iter }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt"]);
+    const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(obj))));
+    return JSON.stringify({ v: 1, kdf: "PBKDF2-SHA256", iter, salt: b64(salt), iv: b64(iv), ct: b64(ct) });
+  }
+  async function pushPlan() {
+    const token = get(K.gh).trim(), r = repo(), pass = get("zepp-daily-passphrase");
+    if (!token || !r) return "Saved on this device. Add a GitHub token in Coach settings to share it with your other devices and the daily note.";
+    if (!pass) return "Saved on this device. Unlock the dashboard first to sync it.";
+    const url = `https://api.github.com/repos/${r}/contents/data/plan.enc`;
+    const headers = { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" };
+    const cur = await fetch(url, { headers, cache: "no-store" });
+    const sha = cur.ok ? (await cur.json()).sha : undefined;
+    const blob = await encrypt({ plan: get(K.plan), profile: get(K.profile), updated: get(K.planAt) }, pass);
+    const res = await fetch(url, { method: "PUT", headers, body: JSON.stringify({ message: "Update encrypted training plan", content: btoa(blob), sha }) });
+    if (res.status === 401 || res.status === 403 || res.status === 404) return "Saved on this device, but GitHub refused the token. It needs Contents: read and write on " + r + ".";
+    if (!res.ok) return `Saved on this device, but syncing failed (HTTP ${res.status}).`;
+    return "Saved and synced. Tomorrow's note will use it.";
+  }
+  async function savePlan(plan, profile) {
+    set(K.plan, plan); set(K.profile, profile); set(K.planAt, new Date().toISOString());
+    $("coach-plan").value = plan; $("coach-profile").value = profile;
+    try { return await pushPlan(); } catch (e) { return "Saved on this device, but syncing failed: " + e.message; }
+  }
+  function adoptServerPlan() {
+    const p = data?.plan;
+    if (!p?.updated || (get(K.planAt) && get(K.planAt) >= p.updated)) return;
+    set(K.plan, p.plan || ""); set(K.profile, p.profile || ""); set(K.planAt, p.updated);
+    $("coach-plan").value = p.plan || ""; $("coach-profile").value = p.profile || "";
+  }
 
   function mdLite(text) {
     const esc = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
@@ -124,19 +168,30 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     return (j.content || []).filter((b) => b.type === "text").map((b) => b.text).join("\n").trim();
   }
 
-  function savePlanFrom(text) {
+  async function savePlanFrom(text) {
     const m = text.match(/<plan>([\s\S]*?)<\/plan>/);
     if (!m) return text;
-    set(K.plan, m[1].trim());
-    $("coach-plan").value = m[1].trim();
-    return text.replace(m[0], "").trim() + "\n\n*Plan updated and saved.*";
+    const msg = await savePlan(m[1].trim(), get(K.profile));
+    return text.replace(m[0], "").trim() + "\n\n*Plan updated. " + msg + "*";
   }
 
   // ---------- daily note ----------
   async function dailyNote(force = false) {
     const box = $("coach-note");
+    const server = data?.coach_note;
+    const planChanged = get(K.planAt) && data?.updated && get(K.planAt) > data.updated;
+    const byline = (n) => `<p class="muted small">Written by the daily job with ${n.model}${n.date === todayISO() ? "" : " on " + n.date}.</p>`;
     const needKey = isGemini(get(K.model, MODELS[0][0])) ? K.gkey : K.key;
-    if (!get(needKey)) { box.innerHTML = '<p class="muted">Add a free Gemini API key in Coach settings below to get a daily coaching note.</p>'; return; }
+    const deviceKey = !!get(needKey);
+    // Prefer today's note from the daily job; write one here only when asked, or when the plan changed since.
+    if (server && !force && (server.date === todayISO() || !deviceKey) && !(planChanged && deviceKey)) {
+      box.innerHTML = mdLite(server.text) + byline(server) + (planChanged ? '<p class="muted small">Your plan changed after this note. The next daily run will use it.</p>' : "");
+      return;
+    }
+    if (!deviceKey) {
+      box.innerHTML = '<p class="muted">No coaching note yet. Add the GEMINI_API_KEY repository secret on GitHub and the daily job will write one every morning.</p>';
+      return;
+    }
     const stamp = (data?.updated || "") + "|" + new Date().toDateString();
     let cached = null;
     try { cached = JSON.parse(get(K.note, "null")); } catch { /* ignore */ }
@@ -169,7 +224,7 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     set(K.chat, JSON.stringify(h)); renderChat();
     $("chat-send").disabled = true;
     try {
-      const reply = savePlanFrom(await ask(h.slice(-20)));
+      const reply = await savePlanFrom(await ask(h.slice(-20)));
       set(K.chat, JSON.stringify(h.concat({ role: "assistant", content: reply })));
     } catch (err) {
       set(K.chat, JSON.stringify(h.concat({ role: "assistant", content: "_Error: " + err.message + "_" })));
@@ -185,11 +240,14 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
     $("coach-gkey").value = get(K.gkey);
     $("coach-plan").value = get(K.plan);
     $("coach-profile").value = get(K.profile);
-    $("coach-save").addEventListener("click", () => {
+    $("coach-gh").value = get(K.gh);
+    $("coach-save").addEventListener("click", async () => {
       set(K.key, $("coach-key").value.trim()); set(K.gkey, $("coach-gkey").value.trim()); set(K.model, $("coach-model").value);
-      set(K.plan, $("coach-plan").value); set(K.profile, $("coach-profile").value);
-      $("coach-saved").hidden = false; setTimeout(() => { $("coach-saved").hidden = true; }, 2000);
-      dailyNote(true);
+      set(K.gh, $("coach-gh").value.trim());
+      const planEdited = $("coach-plan").value !== get(K.plan) || $("coach-profile").value !== get(K.profile);
+      $("coach-saved").textContent = "Saving..."; $("coach-saved").hidden = false;
+      $("coach-saved").textContent = planEdited ? await savePlan($("coach-plan").value, $("coach-profile").value) : "Saved";
+      setTimeout(() => { $("coach-saved").hidden = true; }, 6000);
     });
     $("coach-refresh").addEventListener("click", () => dailyNote(true));
     $("chat-form").addEventListener("submit", send);
@@ -202,6 +260,6 @@ Coach like a thoughtful human coach: specific, encouraging, honest about risk.
 
   window.Coach = {
     init() { initSettings(); renderChat(); },
-    onData(d) { data = d; dailyNote(false); },
+    onData(d) { data = d; adoptServerPlan(); dailyNote(false); },
   };
 })();

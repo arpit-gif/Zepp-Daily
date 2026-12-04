@@ -93,7 +93,10 @@
           <textarea id="coach-plan" rows="10" placeholder="e.g. Half marathon on 15 Feb 2027, goal 1:50. Week 1: Tue 6 km easy, Thu 5x800 m at 4:55/km..."></textarea></label>
         <label class="small">About you (age, injuries, which days you can train, goals)
           <textarea id="coach-profile" rows="3"></textarea></label>
-        <label class="small">Model <select id="coach-model"></select></label>
+        <label class="small">GitHub token to sync your plan across devices and into the daily note (fine-grained, only this repository, Contents: read and write; stays on this device)
+          <input id="coach-gh" type="password" autocomplete="off" placeholder="github_pat_..."></label>
+        <p class="muted small">The daily note is written every morning by the GitHub job using the GEMINI_API_KEY repository secret. The keys below are only for chatting from this device.</p>
+        <label class="small">Chat model <select id="coach-model"></select></label>
         <label class="small">Gemini API key, free from aistudio.google.com (stays on this device only)
           <input id="coach-gkey" type="password" autocomplete="off" placeholder="AIza..."></label>
         <label class="small">Anthropic API key, only for Claude models (stays on this device only)

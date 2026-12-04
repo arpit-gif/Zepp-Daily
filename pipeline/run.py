@@ -7,6 +7,7 @@ Environment:
   STRAVA_CLIENT_ID, STRAVA_CLIENT_SECRET, STRAVA_REFRESH_TOKEN   optional
   BACKFILL_DAYS     days to fetch on the first run (default 60)
   COACH_LINK_TOKEN  optional; publishes an unencrypted coach file at /c/<token>/coach.md
+  GEMINI_API_KEY / ANTHROPIC_API_KEY, COACH_MODEL   optional; daily AI coaching note (see ai_coach.py)
 """
 
 from __future__ import annotations
@@ -19,11 +20,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from . import coach, crypto, strava, summary, zepp
+from . import ai_coach, coach, crypto, strava, summary, zepp
 
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "data" / "history.enc"
 STRAVA_STATE = ROOT / "data" / "strava.enc"
+PLAN = ROOT / "data" / "plan.enc"  # written by the app when you save or change your plan
 SITE = ROOT / "public"
 KEEP_DAYS = 400
 
@@ -139,6 +141,21 @@ def main() -> int:
                   "advice": "The data was fetched but the summary step failed. Charts below are up to date.",
                   "metrics": [], "flags": []}
     coach_md = coach.build(hist["days"], hist["workouts"], report, today)
+
+    plan = {"plan": "", "profile": "", "updated": None}
+    try:
+        plan.update(load(PLAN, passphrase, {}))
+    except Exception as e:
+        log.exception("Could not read the saved plan")
+        status["plan"] = f"error: {type(e).__name__}"
+    note = None
+    try:
+        note = ai_coach.daily_note(coach_md, plan["plan"], plan["profile"], today)
+        if note:
+            status["coach"] = f"ok, {note['model']}"
+    except Exception as e:  # the dashboard still works without the note
+        log.exception("Coach note failed")
+        status["coach"] = f"error: {type(e).__name__}: {str(e)[:200]}"
     payload = {
         "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "timezone": tz,
@@ -147,6 +164,8 @@ def main() -> int:
         "days": {d: r for d, r in hist["days"].items() if d >= (today - timedelta(days=120)).isoformat()},
         "workouts": [w for w in hist["workouts"] if w.get("date", "") >= (today - timedelta(days=120)).isoformat()],
         "coach_md": coach_md,
+        "plan": plan,
+        "coach_note": note,
     }
     if SITE.exists():
         shutil.rmtree(SITE)
@@ -163,8 +182,9 @@ def main() -> int:
     log.info("Summary for %s: %s (%s)", report["date"], report["headline"], status)
 
     # Fail the run only when nothing at all could be fetched, so GitHub emails you.
-    errors = [v for v in status.values() if v.startswith("error")]
-    configured = [v for v in status.values() if v != "not configured"]
+    sources = [status["zepp"], status["strava"]]
+    errors = [v for v in sources if v.startswith("error")]
+    configured = [v for v in sources if v != "not configured"]
     return 1 if configured and len(errors) == len(configured) else 0
 
 
