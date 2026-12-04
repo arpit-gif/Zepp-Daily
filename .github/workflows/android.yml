@@ -1,0 +1,90 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main]
+    paths: ["web/**", "app/**", ".github/workflows/android.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Prepare web assets
+        working-directory: app
+        run: |
+          npm ci
+          npm run prepare-web
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO="${GITHUB_REPOSITORY#*/}"
+          cat > www/config.js <<JS
+          window.ZEPP_DATA_URL = "https://${OWNER}.github.io/${REPO}/data.enc";
+          window.ZEPP_REMINDER_HOUR = ${{ vars.REMINDER_HOUR || 8 }};
+          window.ZEPP_REMINDER_MINUTE = ${{ vars.REMINDER_MINUTE || 30 }};
+          JS
+
+      - name: Generate Android project
+        working-directory: app
+        run: |
+          npx cap add android
+          npx cap sync android
+          # Version code must grow so new APKs install over old ones.
+          sed -i "s/versionCode [0-9]*/versionCode ${{ github.run_number }}/; s/versionName \"[^\"]*\"/versionName \"1.${{ github.run_number }}\"/" android/app/build.gradle
+
+      - name: Build release APK
+        working-directory: app/android
+        run: ./gradlew --no-daemon assembleRelease
+
+      - name: Sign APK
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          IN=app/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          "$BT/zipalign" -f -p 4 "$IN" aligned.apk
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > release.jks
+            PASS="$KEYSTORE_PASSWORD"
+          else
+            echo "::warning::ANDROID_KEYSTORE_B64 is not set. Signing with a throwaway key, so this APK will not install over a previous one."
+            PASS=throwaway
+            keytool -genkeypair -keystore release.jks -storepass "$PASS" -keypass "$PASS" -alias app -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Daily Health"
+          fi
+          "$BT/apksigner" sign --ks release.jks --ks-pass "pass:$PASS" --out DailyHealth.apk aligned.apk
+          "$BT/apksigner" verify DailyHealth.apk
+          rm -f release.jks
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DailyHealth-apk
+          path: DailyHealth.apk
+
+      - name: Publish to the "Latest app" release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view app-latest >/dev/null 2>&1 || \
+            gh release create app-latest --title "Latest Android app" --notes "Download DailyHealth.apk on your phone and open it to install or update."
+          gh release upload app-latest DailyHealth.apk --clobber
+          gh release edit app-latest --notes "Build ${{ github.run_number }} from $(git rev-parse --short HEAD). Download DailyHealth.apk on your phone and open it to install or update."

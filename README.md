@@ -1,0 +1,61 @@
+# Daily Health
+
+A personal training dashboard and AI coach fed by an Amazfit watch (Zepp) and Strava.
+
+- **Every morning** a free GitHub Actions job pulls sleep stages, HRV, resting heart rate, stress, readiness, SpO2 and workouts from Zepp (and workouts from Strava), then writes a rule-based recovery summary.
+- **Your data stays private.** It is AES-256 encrypted with your passphrase before it is committed or published. The public site only serves the encrypted file, and it is decrypted in your browser or phone.
+- **AI coach.** In the app, a coach reads your data and your training plan, writes a daily note and answers questions in chat. It runs on your own Anthropic API key (pay as you go, about $1-2 a month on Sonnet), not on a Claude subscription. The rule-based summary keeps working without it.
+- **Android app.** A sideloaded APK built by GitHub Actions, with a daily reminder notification. The same dashboard opens in any browser at `https://<user>.github.io/zepp-daily/`.
+
+## One-time setup
+
+1. **Secrets** (repo Settings > Secrets and variables > Actions > New repository secret):
+
+   | Secret | What |
+   | --- | --- |
+   | `DATA_PASSPHRASE` | A long passphrase you choose. You type it once in the app to unlock your data. |
+   | `ZEPP_EMAIL`, `ZEPP_PASSWORD` | Your Zepp account login. If you sign in to Zepp with Google or Apple, set a password first via "Forgot password" in the Zepp app. |
+   | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET` | Optional, see Strava below. |
+   | `COACH_LINK_TOKEN` | Optional. 24+ random letters/digits. Publishes an unencrypted `c/<token>/coach.md` that you can give to Claude as a link. Anyone with the link can read it. |
+   | `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD` | Signing key for the APK, so updates install over the old version. |
+
+2. **Variable** (same page, Variables tab): `TIMEZONE`, for example `Asia/Kolkata`.
+3. **Pages**: Settings > Pages > Source: GitHub Actions.
+4. Run **Actions > Daily update > Run workflow** once. The first run back-fills 60 days.
+5. On your phone, open the **Latest Android app** release, download `DailyHealth.apk` and install it (allow "Install unknown apps" for your browser when asked).
+6. In the app, enter your passphrase. Then open **Coach settings**, paste your training plan and an Anthropic API key from [platform.claude.com](https://platform.claude.com) (Settings > API keys, after adding credit).
+
+### Strava (optional, recommended for workouts)
+
+1. Create an API app at <https://www.strava.com/settings/api>. Set **Authorization Callback Domain** to `localhost`.
+2. Save its Client ID and Client Secret as the `STRAVA_CLIENT_ID` and `STRAVA_CLIENT_SECRET` secrets.
+3. Open this URL with your Client ID filled in and click **Authorize**:
+   `https://www.strava.com/oauth/authorize?client_id=YOUR_ID&response_type=code&redirect_uri=http://localhost&approval_prompt=force&scope=activity:read_all`
+4. Your browser lands on a `http://localhost/...` page that fails to load. Copy that whole address, then run **Actions > Connect Strava (one time)** and paste it. Do this within a few minutes, because the code expires.
+
+## How it works
+
+```
+watch -> Zepp app -> Zepp cloud --\
+                     Strava ------+-> GitHub Actions (daily) -> encrypted data -> GitHub Pages -> app / browser
+                                                                                         \-> AI coach (your API key, on your device)
+```
+
+- `pipeline/zepp.py` reads Zepp's cloud through its **unofficial** API (login via the MIT-licensed [huami-token](https://codeberg.org/argrento/huami-token) library). Endpoints follow what the open-source projects [zepp-mcp](https://github.com/hrishikeshmane/zepp-mcp) and [zepp-mcp-go](https://github.com/kondratjev/zepp-mcp-go) documented. Zepp can change this API at any time; when that happens the job fails, GitHub emails you, and the dashboard keeps the last good data and shows that it is stale.
+- `pipeline/strava.py` uses Strava's official API.
+- `pipeline/summary.py` compares last night with your own 30-day normal (HRV, resting HR), checks sleep and training load, and picks "Good to train", "Go easy" or "Recovery day".
+- `pipeline/coach.py` builds a compact Markdown export of 30 days of data for the AI coach and the "Copy for Claude" button.
+- `web/` is the dashboard; `web/coach.js` is the AI coach. The API key, plan and chat stay in the device's local storage and requests go straight to Anthropic.
+- `app/` wraps `web/` as an Android app with Capacitor.
+
+## Costs
+
+Everything is free except the optional AI coach: GitHub Actions minutes (a run takes about a minute), GitHub Pages and Strava's API cost nothing. The coach uses Anthropic API credit: roughly $1-2 a month on Claude Sonnet 5.5 for a daily note plus regular chat, about $0.10 on Haiku 5.5.
+
+## Development
+
+```
+pip install -r requirements.txt pytest
+python -m pytest -q
+DATA_PASSPHRASE=test python -m pipeline.run   # builds public/ without credentials
+```
