@@ -43,6 +43,7 @@
   }
 
   // ---------- formatting ----------
+  const num = (v) => (v === null || v === undefined || v === "" || isNaN(Number(v)) ? undefined : Number(v));
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
   const fmtDate = (iso) => new Date(iso + "T12:00:00").toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "short" });
   const hm = (min) => `${Math.floor(min / 60)}h ${String(Math.round(min % 60)).padStart(2, "0")}m`;
@@ -71,8 +72,8 @@
 
     const end = s.date || new Date().toISOString().slice(0, 10);
     const days = data.days || {};
-    $("chart-hrv").innerHTML = lineChart(lastDays(30, end).map((d) => [d, days[d]?.hrv_ms ?? days[d]?.hrv_sdnn_ms]), { band: true, unit: "ms" });
-    $("chart-rhr").innerHTML = lineChart(lastDays(30, end).map((d) => [d, days[d]?.rhr]), { unit: "bpm" });
+    $("chart-hrv").innerHTML = lineChart(lastDays(30, end).map((d) => [d, num(days[d]?.hrv_ms ?? days[d]?.hrv_sdnn_ms)]), { band: true, unit: "ms" });
+    $("chart-rhr").innerHTML = lineChart(lastDays(30, end).map((d) => [d, num(days[d]?.rhr)]), { unit: "bpm" });
     $("chart-sleep").innerHTML = sleepChart(lastDays(14, end).map((d) => [d, days[d]?.sleep]));
 
     const since = lastDays(14, end)[0];

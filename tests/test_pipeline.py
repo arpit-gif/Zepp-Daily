@@ -139,3 +139,17 @@ def test_signing_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(_sys, "argv", ["x", "load", str(tmp_path / "out.jks")])
     assert signing.main() == 0
     assert (tmp_path / "out.jks").read_bytes() == b"\x00keystore"
+
+
+def test_summary_accepts_string_numbers():
+    # Zepp returns many values as strings, e.g. avgStress "35".
+    today = date(2026, 12, 4)
+    days = {d: {k: (str(v) if k in ("hrv_ms", "rhr") else v) for k, v in r.items()} for d, r in _history(today).items()}
+    days[today.isoformat()] = {"hrv_ms": "41", "rhr": "58", "readiness": "64", "stress": {"avg": "65"},
+                               "spo2": "97", "sleep": {"asleep_min": 400}}
+    s = summary.summarize(days, [{"date": "2026-12-03", "duration_s": "1800"}], today)
+    assert s["level"] == "rest" and "stress_high" in s["flags"]
+
+
+def test_clean_converts_and_drops_sentinels():
+    assert zepp._clean("35") == 35 and zepp._clean("255") is None and zepp._clean(None) is None
