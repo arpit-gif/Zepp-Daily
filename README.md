@@ -13,11 +13,10 @@ A personal training dashboard and AI coach fed by an Amazfit watch (Zepp) and St
 
    | Secret | What |
    | --- | --- |
-   | `DATA_PASSPHRASE` | A long passphrase you choose. You type it once in the app to unlock your data. |
+   | `DATA_PASSPHRASE` | A long passphrase you choose. You type it once in the app to unlock your data. It also encrypts the app's signing key, which the first Android build creates and saves in `data/signing.enc`. |
    | `ZEPP_EMAIL`, `ZEPP_PASSWORD` | Your Zepp account login. If you sign in to Zepp with Google or Apple, set a password first via "Forgot password" in the Zepp app. |
    | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET` | Optional, see Strava below. |
    | `COACH_LINK_TOKEN` | Optional. 24+ random letters/digits. Publishes an unencrypted `c/<token>/coach.md` that you can give to Claude as a link. Anyone with the link can read it. |
-   | `ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD` | Signing key for the APK, so updates install over the old version. |
 
 2. **Variable** (same page, Variables tab): `TIMEZONE`, for example `Asia/Kolkata`.
 3. **Pages**: Settings > Pages > Source: GitHub Actions.

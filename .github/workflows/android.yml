@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     paths: ["web/**", "app/**", ".github/workflows/android.yml"]
+  pull_request:
+    paths: ["web/**", "app/**", ".github/workflows/android.yml"]
   workflow_dispatch:
 
 permissions:
@@ -55,32 +57,49 @@ jobs:
         working-directory: app/android
         run: ./gradlew --no-daemon assembleRelease
 
+      - uses: actions/setup-python@v5
+        if: github.event_name != 'pull_request'
+        with:
+          python-version: "3.12"
+
       - name: Sign APK
+        if: github.event_name != 'pull_request'
         env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          DATA_PASSPHRASE: ${{ secrets.DATA_PASSPHRASE }}
         run: |
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          IN=app/android/app/build/outputs/apk/release/app-release-unsigned.apk
-          "$BT/zipalign" -f -p 4 "$IN" aligned.apk
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > release.jks
-            PASS="$KEYSTORE_PASSWORD"
-          else
-            echo "::warning::ANDROID_KEYSTORE_B64 is not set. Signing with a throwaway key, so this APK will not install over a previous one."
-            PASS=throwaway
-            keytool -genkeypair -keystore release.jks -storepass "$PASS" -keypass "$PASS" -alias app -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Daily Health"
+          if [ -z "$DATA_PASSPHRASE" ]; then
+            echo "::error::Add the DATA_PASSPHRASE secret first (see README). It also protects the app signing key."
+            exit 1
           fi
+          pip install -q cryptography
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 4 app/android/app/build/outputs/apk/release/app-release-unsigned.apk aligned.apk
+          # The same key must sign every build, or updates won't install. It lives in the repo,
+          # encrypted with DATA_PASSPHRASE; the first build creates it.
+          if PASS=$(python -m pipeline.signing load release.jks); then
+            echo "Using the saved signing key"
+          else
+            PASS=$(python -c "import secrets; print(secrets.token_urlsafe(24))")
+            keytool -genkeypair -keystore release.jks -storepass "$PASS" -keypass "$PASS" -alias app \
+              -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Daily Health"
+            python -m pipeline.signing save release.jks "$PASS"
+            git config user.name "zepp-daily bot"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add data/signing.enc && git commit -m "Add encrypted app signing key" && git pull --rebase && git push
+          fi
+          echo "::add-mask::$PASS"
           "$BT/apksigner" sign --ks release.jks --ks-pass "pass:$PASS" --out DailyHealth.apk aligned.apk
           "$BT/apksigner" verify DailyHealth.apk
           rm -f release.jks
 
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
         with:
           name: DailyHealth-apk
           path: DailyHealth.apk
 
       - name: Publish to the "Latest app" release
+        if: github.event_name != 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -126,3 +126,16 @@ def test_coach_link_published(tmp_path, monkeypatch):
         monkeypatch.delenv(k, raising=False)
     assert run.main() == 0
     assert (tmp_path / "public" / "c" / ("a" * 32) / "coach.md").exists()
+
+
+def test_signing_roundtrip(tmp_path, monkeypatch):
+    import sys as _sys
+    from pipeline import signing
+    monkeypatch.setattr(signing, "STATE", tmp_path / "signing.enc")
+    monkeypatch.setenv("DATA_PASSPHRASE", "pw")
+    (tmp_path / "in.jks").write_bytes(b"\x00keystore")
+    monkeypatch.setattr(_sys, "argv", ["x", "save", str(tmp_path / "in.jks"), "secretpw"])
+    assert signing.main() == 0
+    monkeypatch.setattr(_sys, "argv", ["x", "load", str(tmp_path / "out.jks")])
+    assert signing.main() == 0
+    assert (tmp_path / "out.jks").read_bytes() == b"\x00keystore"
