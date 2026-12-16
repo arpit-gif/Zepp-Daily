@@ -1,12 +1,16 @@
 """Read-only client for the Zepp (Amazfit) cloud.
 
 This uses Zepp's *unofficial* API, the same one the Zepp phone app talks to.
-Login is handled by the MIT-licensed `huami-token` library, which implements the
-encrypted email/password handshake. Data endpoints were documented by the
-open-source projects listed in the README.
+Data endpoints were documented by the open-source projects listed in the README.
 
-Zepp rate-limits logins, so we log in once per run and re-login only when Zepp
-rejects the token.
+Login uses Zepp's *web* sign-in (`com.huami.webapp`, as on user.zepp.com), not the
+Android app identity. Zepp allows one Android session per account, so signing in
+as Android (what the `huami-token` library does) logs the phone's Zepp app out,
+and logging back in on the phone kills our token in turn. A web session sits next
+to the phone session instead.
+
+The app token is kept between runs (encrypted, by run.py) and we only sign in again
+when Zepp rejects it, so logins are rare and stay clear of Zepp's rate limits.
 """
 
 from __future__ import annotations
@@ -14,11 +18,11 @@ from __future__ import annotations
 import base64
 import json
 import logging
-import sys
 import time
 import uuid
 from datetime import date, datetime, timedelta
 from datetime import time as dtime
+from urllib.parse import parse_qs, quote, urlparse
 from zoneinfo import ZoneInfo
 
 import requests
@@ -26,6 +30,19 @@ import requests
 log = logging.getLogger(__name__)
 
 DATA_HOST = "https://api-mifit.zepp.com"
+REG_HOST = "https://api-user.huami.com"
+WEB_APP = "com.huami.webapp"
+WEB_REDIRECT = "https://s3-us-west-2.amazonaws.com/hm-registration/successsignin.html"
+WEB_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+# Data calls use the phone app's headers; Zepp accepts a web-issued token with them.
+DATA_HEADERS = {
+    "hm-privacy-diagnostics": "false", "country": "US", "appplatform": "android_phone",
+    "hm-privacy-ceip": "false", "timezone": "Europe/London", "channel": "a100900101016",
+    "vb": "202509151347", "cv": "151689_9.12.5", "appname": "com.huami.midong", "v": "2.0",
+    "vn": "9.12.5", "lang": "en_US", "user-agent": "Zepp/9.12.5 (Pixel 4; Android 12; Density/2.75)",
+    "accept-encoding": "gzip",
+}
 NO_DATA = 255  # sentinel Zepp uses for "no value"
 
 # Cloud sport type codes (from rolandsz/Mi-Fit-and-Zepp-workout-exporter). Unknown codes stay numeric.
@@ -43,35 +60,91 @@ class ZeppError(RuntimeError):
 
 
 class ZeppClient:
-    def __init__(self, email: str, password: str, tz: str = "UTC"):
+    def __init__(self, email: str, password: str, tz: str = "UTC", token: dict | None = None):
         self.email = email
         self.password = password
         self.tz = ZoneInfo(tz)
         self.http = requests.Session()
         self.app_token: str | None = None
         self.user_id: str | None = None
+        self.logins = 0  # sign-ins done by this run, so run.py knows to save the new token
+        self._headers = dict(DATA_HEADERS)
+        if token and token.get("email") == email and token.get("app_token") and token.get("user_id"):
+            self.app_token, self.user_id = token["app_token"], str(token["user_id"])
+
+    def token_state(self) -> dict:
+        return {"email": self.email, "app_token": self.app_token, "user_id": self.user_id,
+                "saved": int(time.time())}
+
+    def ensure_login(self) -> None:
+        if not self.app_token or not self.user_id:
+            self.login()
 
     # ---------- auth ----------
     def login(self) -> None:
-        from huami_token.zepp import ZeppSession  # imported lazily so tests don't need it
-        from loguru import logger
+        """Web sign-in: email/password -> access code -> login token -> app token.
 
-        # huami-token logs request payloads at DEBUG level, which would include the
-        # password. Only let warnings through so nothing sensitive reaches CI logs.
-        logger.remove()
-        logger.add(sys.stderr, level="WARNING")
+        Errors name the failing step only, never the credentials.
+        """
+        web = {"app_name": WEB_APP, "origin": "https://user.zepp.com", "referer": "https://user.zepp.com/"}
+        r = self.http.post(
+            f"{REG_HOST}/registrations/{quote(self.email, safe='')}/tokens",
+            data={"client_id": "HuaMi", "json_response": "true", "name": self.email, "password": self.password,
+                  "redirect_uri": WEB_REDIRECT, "state": "REDIRECTION", "token": "access"},
+            headers=dict(web, **{"content-type": "application/x-www-form-urlencoded"}),
+            allow_redirects=False, timeout=30,
+        )
+        access, country = None, None
+        loc = r.headers.get("Location", "")
+        if loc:
+            q = parse_qs(urlparse(loc).query)
+            access = (q.get("access") or [None])[0]
+            country = (q.get("country_code") or [None])[0]
+        if not access and r.status_code == 200:
+            j = _json(r)
+            access = j.get("access") or j.get("code")
+            country = j.get("country_code")
+        if not access:
+            raise ZeppError(f"Zepp sign-in failed at the password step (HTTP {r.status_code}); "
+                            "check ZEPP_EMAIL and ZEPP_PASSWORD")
+        country = (country or "US").upper()
 
-        session = ZeppSession(self.email, self.password)
-        session.login()
-        self.app_token = session.app_token
-        self.user_id = session.user_id
-        self._headers = _headers_template()
+        hdr = dict(web, appname=WEB_APP, appplatform="web", **{"user-agent": WEB_UA})
+        r = self.http.post(
+            DATA_HOST + "/v2/client/login",
+            data={"allow_registration": "false", "app_name": WEB_APP, "app_version": "1.0.0", "code": access,
+                  "country_code": country, "device_id": f"web_{uuid.uuid4()}", "device_model": "web",
+                  "dn": "api-mifit.zepp.com,api-user.zepp.com,api-watch.zepp.com,auth.zepp.com",
+                  "grant_type": "access_token", "source": WEB_APP, "third_name": "huami"},
+            headers=hdr, timeout=30,
+        )
+        info = _json(r).get("token_info") or {}
+        login_token, user_id = info.get("login_token"), info.get("user_id")
+        if not login_token or not user_id:
+            raise ZeppError(f"Zepp sign-in failed at the session step (HTTP {r.status_code})")
+        app_token = info.get("app_token")
+        if not app_token:
+            r = self.http.get(
+                DATA_HOST + "/v1/client/app_tokens",
+                params={"app_name": WEB_APP, "dn": "api-mifit.zepp.com,api-user.zepp.com,auth.zepp.com",
+                        "login_token": login_token},
+                headers=hdr, timeout=30,
+            )
+            app_token = (_json(r).get("token_info") or {}).get("app_token")
+        if not app_token:
+            raise ZeppError(f"Zepp sign-in failed at the app-token step (HTTP {r.status_code})")
+        self.app_token, self.user_id = app_token, str(user_id)
+        self.logins += 1
+        log.info("Signed in to Zepp (web session)")
 
     def _get(self, path: str, params: dict, retry: bool = True) -> dict:
-        if not self.app_token:
-            self.login()
+        self.ensure_login()
         headers = dict(self._headers, apptoken=self.app_token, **{"x-request-id": str(uuid.uuid4())})
         r = self.http.get(DATA_HOST + path, headers=headers, params=params, timeout=40)
+        if r.status_code in (401, 403) and retry:
+            log.info("Zepp token rejected (HTTP %s), signing in again", r.status_code)
+            self.login()
+            return self._get(path, params, retry=False)
         if r.status_code == 429 and retry:
             time.sleep(15)
             return self._get(path, params, retry=False)
@@ -489,12 +562,12 @@ def parse_sleep(slp: dict) -> dict | None:
     return out
 
 
-def _headers_template() -> dict:
+def _json(r) -> dict:
     try:
-        from huami_token.constants import HEADERS
-        return dict(HEADERS.ZEPP_DEVICES.value)
-    except Exception:  # pragma: no cover - fallback if the library layout changes
-        return {"appname": "com.huami.midong", "appPlatform": "web", "User-Agent": "Zepp/9.0"}
+        j = r.json()
+    except ValueError:
+        return {}
+    return j if isinstance(j, dict) else {}
 
 
 def _invalid_token(j) -> bool:

@@ -25,6 +25,7 @@ from . import ai_coach, coach, crypto, insights, strava, summary, zepp
 ROOT = Path(__file__).resolve().parent.parent
 HISTORY = ROOT / "data" / "history.enc"
 STRAVA_STATE = ROOT / "data" / "strava.enc"
+ZEPP_STATE = ROOT / "data" / "zepp.enc"  # Zepp app token, reused so we rarely sign in
 PLAN = ROOT / "data" / "plan.enc"  # written by the app when you save or change your plan
 SITE = ROOT / "public"
 KEEP_DAYS = 730          # daily health records (sleep, HRV, ...)
@@ -120,9 +121,14 @@ def main() -> int:
     status = {"zepp": "not configured", "strava": "not configured"}
 
     if os.environ.get("ZEPP_EMAIL") and os.environ.get("ZEPP_PASSWORD"):
+        client = None
         try:
-            client = zepp.ZeppClient(os.environ["ZEPP_EMAIL"], os.environ["ZEPP_PASSWORD"], tz)
-            client.login()
+            try:
+                token = load(ZEPP_STATE, passphrase, {})
+            except Exception:
+                token = {}
+            client = zepp.ZeppClient(os.environ["ZEPP_EMAIL"], os.environ["ZEPP_PASSWORD"], tz, token)
+            client.ensure_login()  # no-op while the saved token still works
             if os.environ.get("ZEPP_PROBE"):
                 client.probe(today - timedelta(days=90), today)
             # Workout history is read back a full year once; after that only recent ones.
@@ -150,6 +156,10 @@ def main() -> int:
         except Exception as e:  # keep yesterday's data rather than failing the page
             log.exception("Zepp fetch failed")
             status["zepp"] = f"error: {type(e).__name__}: {str(e)[:200]}"
+        finally:
+            # Keep a fresh token for the next run, so it doesn't sign in again.
+            if client is not None and client.logins and client.app_token:
+                save(ZEPP_STATE, client.token_state(), passphrase)
 
     if os.environ.get("STRAVA_CLIENT_ID") and os.environ.get("STRAVA_CLIENT_SECRET"):
         try:
