@@ -302,3 +302,98 @@ def test_workout_feedback_once(monkeypatch):
     assert ai_coach.workout_feedback(ws, "", "", "", date(2026, 12, 4))["text"] == "Nice even pacing."
     assert ai_coach.workout_feedback(ws, "", "", "", date(2026, 12, 4)) is None
     assert "km 1 5:00/km HR 150" in ai_coach.describe_workout(ws[0])
+
+
+class _Resp:
+    def __init__(self, status=200, body=None, headers=None):
+        self.status_code, self._body, self.headers = status, body, headers or {}
+
+    def json(self):
+        if self._body is None:
+            raise ValueError("no json")
+        return self._body
+
+
+class _FakeHttp:
+    """Records calls; answers the web sign-in and data calls."""
+
+    def __init__(self, data_responses=()):
+        self.calls = []
+        self.data = list(data_responses)
+
+    def post(self, url, data=None, headers=None, **kw):
+        self.calls.append(("POST", url, data, headers))
+        if "/registrations/" in url:
+            loc = "https://s3-us-west-2.amazonaws.com/x?access=ACC&country_code=IN"
+            return _Resp(303, None, {"Location": loc})
+        return _Resp(200, {"token_info": {"login_token": "LT", "user_id": "42"}})
+
+    def get(self, url, params=None, headers=None, **kw):
+        self.calls.append(("GET", url, params, headers))
+        if url.endswith("/v1/client/app_tokens"):
+            return _Resp(200, {"token_info": {"app_token": "AT-new"}})
+        return self.data.pop(0) if self.data else _Resp(200, {"items": []})
+
+
+def test_zepp_login_uses_web_identity_not_android():
+    from pipeline import zepp
+    c = zepp.ZeppClient("a@b.c", "pw")
+    c.http = _FakeHttp()
+    c.login()
+    assert (c.app_token, c.user_id, c.logins) == ("AT-new", "42", 1)
+    login = [x for x in c.http.calls if x[1].endswith("/v2/client/login")][0]
+    assert login[2]["app_name"] == "com.huami.webapp"
+    assert login[2]["device_model"] == "web"
+    assert login[2]["country_code"] == "IN"
+    assert all("android" not in str(x[2]) for x in c.http.calls if x[0] == "POST")
+
+
+def test_zepp_saved_token_is_reused_without_login():
+    from pipeline import zepp
+    c = zepp.ZeppClient("a@b.c", "pw", token={"email": "a@b.c", "app_token": "AT-old", "user_id": "42"})
+    c.http = _FakeHttp()
+    c.ensure_login()
+    c._get("/v2/users/me/events", {})
+    assert c.logins == 0
+    assert not [x for x in c.http.calls if x[0] == "POST"]
+    assert c.http.calls[-1][3]["apptoken"] == "AT-old"
+
+
+def test_zepp_token_for_other_account_is_ignored():
+    from pipeline import zepp
+    c = zepp.ZeppClient("a@b.c", "pw", token={"email": "x@y.z", "app_token": "AT", "user_id": "1"})
+    assert c.app_token is None
+
+
+def test_zepp_relogs_once_when_token_rejected():
+    from pipeline import zepp
+    c = zepp.ZeppClient("a@b.c", "pw", token={"email": "a@b.c", "app_token": "AT-old", "user_id": "42"})
+    c.http = _FakeHttp([_Resp(401, {"message": "invalid token"}), _Resp(200, {"items": [1]})])
+    assert c._get("/v2/users/me/events", {}) == {"items": [1]}
+    assert c.logins == 1 and c.app_token == "AT-new"
+
+
+def test_run_saves_new_zepp_token(tmp_path, monkeypatch):
+    from pipeline import zepp
+    for name in ("HISTORY", "STRAVA_STATE", "PLAN", "ZEPP_STATE"):
+        monkeypatch.setattr(run, name, tmp_path / f"{name}.enc")
+    monkeypatch.setattr(run, "SITE", tmp_path / "public")
+    monkeypatch.setenv("DATA_PASSPHRASE", "pw")
+    monkeypatch.setenv("ZEPP_EMAIL", "a@b.c")
+    monkeypatch.setenv("ZEPP_PASSWORD", "pw")
+    for k in ("GEMINI_API_KEY", "ANTHROPIC_API_KEY", "STRAVA_CLIENT_ID", "STRAVA_CLIENT_SECRET"):
+        monkeypatch.delenv(k, raising=False)
+
+    def fake_login(self):
+        self.app_token, self.user_id, self.logins = "AT", "42", self.logins + 1
+
+    monkeypatch.setattr(zepp.ZeppClient, "login", fake_login)
+    monkeypatch.setattr(zepp, "fetch_all", lambda *a: ({}, []))
+    monkeypatch.setattr(zepp, "add_details", lambda *a: 0)
+    assert run.main() == 0
+    saved = crypto.decrypt_json((tmp_path / "ZEPP_STATE.enc").read_text(), "pw")
+    assert saved["app_token"] == "AT" and saved["email"] == "a@b.c"
+
+    # Next run reuses it: no sign-in.
+    monkeypatch.setattr(zepp.ZeppClient, "login", lambda self: (_ for _ in ()).throw(AssertionError("login")))
+    assert run.main() == 0

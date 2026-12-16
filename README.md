@@ -48,7 +48,7 @@ watch -> Zepp app -> Zepp cloud --\
                                                                                          \-> AI coach (your API key, on your device)
 ```
 
-- `pipeline/zepp.py` reads Zepp's cloud through its **unofficial** API (login via the MIT-licensed [huami-token](https://codeberg.org/argrento/huami-token) library). Endpoints follow what the open-source projects [zepp-mcp](https://github.com/hrishikeshmane/zepp-mcp) and [zepp-mcp-go](https://github.com/kondratjev/zepp-mcp-go) documented. Zepp can change this API at any time; when that happens the job fails, GitHub emails you, and the dashboard keeps the last good data and shows that it is stale.
+- `pipeline/zepp.py` reads Zepp's cloud through its **unofficial** API (it signs in as Zepp's web client, like user.zepp.com, so the Zepp phone app stays signed in; the token is kept encrypted in `data/zepp.enc` and reused, so it only signs in again when Zepp expires it). Endpoints follow what the open-source projects [zepp-mcp](https://github.com/hrishikeshmane/zepp-mcp) and [zepp-mcp-go](https://github.com/kondratjev/zepp-mcp-go) documented. Zepp can change this API at any time; when that happens the job fails, GitHub emails you, and the dashboard keeps the last good data and shows that it is stale.
 - `pipeline/strava.py` uses Strava's official API.
 - `pipeline/summary.py` compares last night with your own 30-day normal (HRV, resting HR), checks sleep and training load, and picks "Good to train", "Go easy" or "Recovery day".
 - `pipeline/coach.py` builds a compact Markdown export of 30 days of data for the AI coach and the "Copy for Claude" button.
